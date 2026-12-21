@@ -1,12 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
 import io
 import os
+import re
+import secrets
 import tempfile
 import zipfile
 
 from flask import (
     current_app,
     flash,
+    jsonify,
     redirect,
     render_template,
     request,
@@ -25,6 +28,9 @@ from app.services.watermark_manager import WatermarkManager
 
 
 _MAX_SESSION_OWNED_FILES = 50
+_UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024  # 2 MB per chunk (safe for slow connections & reverse proxies)
+_MAX_CHUNK_BYTES = 4 * 1024 * 1024
+_HEX32_RE = re.compile(r'^[0-9a-f]{32}$')
 
 
 def _parse_quality(raw_value):
@@ -161,6 +167,205 @@ def index():
         return redirect(url_for('main.batch_result'))
 
     return render_template('index.html', max_batch_size=max_batch)
+
+
+def _cleanup_chunk_parts(upload_token):
+    """Deletes any partial chunk files belonging to an upload token."""
+    if not upload_token or not _HEX32_RE.match(upload_token):
+        return
+    upload_folder = current_app.config['UPLOAD_FOLDER']
+    if not os.path.isdir(upload_folder):
+        return
+    prefix = f".tmp_chunk_{upload_token}_"
+    try:
+        for name in os.listdir(upload_folder):
+            if name.startswith(prefix) and name.endswith('.part'):
+                try:
+                    os.remove(os.path.join(upload_folder, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+@main.route('/upload/init', methods=['POST'])
+def upload_init():
+    """Initializes a chunked upload session so large photos never hit proxy/worker timeouts."""
+    if current_app.config.get('RATE_LIMIT_ENABLED', True):
+        limit = int(current_app.config.get('RATE_LIMIT_UPLOAD_PER_MIN', 30))
+        client_ip = request.remote_addr or 'unknown'
+        allowed, retry_after = rate_limiter.is_allowed(f'upload:{client_ip}', limit, 60)
+        if not allowed:
+            resp = jsonify({'error': 'Too many uploads. Please wait a moment and try again.'})
+            resp.status_code = 429
+            resp.headers['Retry-After'] = str(retry_after)
+            return resp
+
+    ImageHandler.maybe_cleanup()
+    payload = request.get_json(silent=True) or {}
+    try:
+        file_count = int(payload.get('file_count', 0))
+    except (TypeError, ValueError):
+        file_count = 0
+
+    max_batch = current_app.config.get('MAX_BATCH_SIZE', 10)
+    if file_count < 1 or file_count > max_batch:
+        return jsonify({'error': f'Please select between 1 and {max_batch} files.'}), 400
+
+    current_batch = _get_valid_batch_files()
+    if len(current_batch) + file_count > max_batch:
+        return jsonify({'error': f'Cannot add files. Total batch size would exceed {max_batch}.'}), 400
+
+    # Clean up any abandoned previous chunk upload in this session
+    prev = session.get('active_upload')
+    if isinstance(prev, dict) and prev.get('token'):
+        _cleanup_chunk_parts(prev['token'])
+
+    upload_token = secrets.token_hex(16)
+    session['active_upload'] = {
+        'token': upload_token,
+        'files': [],
+        'expected': file_count,
+        'skipped': 0,
+    }
+    session.permanent = True
+
+    return jsonify({
+        'upload_token': upload_token,
+        'chunk_size': _UPLOAD_CHUNK_SIZE,
+        'max_file_size': current_app.config.get('MAX_CONTENT_LENGTH', 150 * 1024 * 1024),
+    })
+
+
+@main.route('/upload/chunk', methods=['POST'])
+def upload_chunk():
+    """Receives a single idempotent chunk of a file and validates/commits on the final chunk."""
+    active = session.get('active_upload')
+    upload_token = request.form.get('upload_token', '')
+    if not isinstance(active, dict) or not upload_token or active.get('token') != upload_token:
+        return jsonify({'error': 'Invalid or expired upload session.'}), 400
+
+    file_id = request.form.get('file_id', '')
+    original_filename = request.form.get('filename', '')
+    if not _HEX32_RE.match(file_id) or not original_filename:
+        return jsonify({'error': 'Invalid chunk parameters.'}), 400
+
+    if not ImageHandler.allowed_file(original_filename):
+        return jsonify({'error': f'Unsupported file type: {original_filename}'}), 400
+
+    try:
+        chunk_index = int(request.form.get('chunk_index', -1))
+        total_chunks = int(request.form.get('total_chunks', 0))
+        chunk_size = int(request.form.get('chunk_size', _UPLOAD_CHUNK_SIZE))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Invalid chunk metadata.'}), 400
+
+    if (
+        chunk_index < 0
+        or total_chunks < 1
+        or total_chunks > 1000
+        or chunk_index >= total_chunks
+        or chunk_size < 1
+        or chunk_size > _MAX_CHUNK_BYTES
+    ):
+        return jsonify({'error': 'Chunk index or size out of range.'}), 400
+
+    chunk_file = request.files.get('chunk')
+    if not chunk_file:
+        return jsonify({'error': 'Missing chunk payload.'}), 400
+
+    chunk_data = chunk_file.read(_MAX_CHUNK_BYTES + 1)
+    if len(chunk_data) > _MAX_CHUNK_BYTES:
+        return jsonify({'error': 'Chunk exceeds maximum allowed chunk size.'}), 413
+
+    max_total = current_app.config.get('MAX_CONTENT_LENGTH', 150 * 1024 * 1024)
+    offset = chunk_index * chunk_size
+    end_pos = offset + len(chunk_data)
+    if end_pos > max_total:
+        return jsonify({'error': 'File exceeds maximum allowed size.'}), 413
+
+    upload_folder = current_app.config['UPLOAD_FOLDER']
+    os.makedirs(upload_folder, exist_ok=True)
+    part_path = os.path.join(upload_folder, f".tmp_chunk_{upload_token}_{file_id}.part")
+
+    try:
+        mode = 'r+b' if os.path.exists(part_path) else 'wb'
+        with open(part_path, mode) as fp:
+            fp.seek(offset)
+            fp.write(chunk_data)
+            if chunk_index == total_chunks - 1:
+                fp.truncate(end_pos)
+    except OSError as e:
+        current_app.logger.error(f"Chunk write error: {e}")
+        return jsonify({'error': 'Failed to store upload chunk.'}), 500
+
+    if chunk_index < total_chunks - 1:
+        return jsonify({'status': 'chunk_ok', 'chunk_index': chunk_index})
+
+    # Final chunk received: run full validation, pixel-bomb check, HEIC conversion, and commit
+    saved_filename = ImageHandler.save_image_from_path(part_path, original_filename)
+    if not saved_filename:
+        active['skipped'] = active.get('skipped', 0) + 1
+        session['active_upload'] = active
+        return jsonify({'status': 'file_skipped', 'error': 'Invalid or corrupted image file.'}), 400
+
+    _register_owned_files([saved_filename])
+    files_list = list(active.get('files', []))
+    if saved_filename not in files_list:
+        files_list.append(saved_filename)
+    active['files'] = files_list
+    session['active_upload'] = active
+
+    return jsonify({'status': 'file_complete', 'filename': saved_filename})
+
+
+@main.route('/upload/complete', methods=['POST'])
+def upload_complete():
+    """Finalizes a chunked upload session and returns the target redirect URL."""
+    payload = request.get_json(silent=True) or {}
+    upload_token = payload.get('upload_token', '')
+    active = session.get('active_upload')
+
+    if not isinstance(active, dict) or not upload_token or active.get('token') != upload_token:
+        return jsonify({'error': 'Invalid or expired upload session.'}), 400
+
+    _cleanup_chunk_parts(upload_token)
+    session.pop('active_upload', None)
+
+    saved_filenames = [f for f in active.get('files', []) if ImageHandler.file_exists(f)]
+    if not saved_filenames:
+        return jsonify({
+            'error': 'No valid image files could be processed. Supported formats: JPG, PNG, WEBP, HEIC, TIFF.'
+        }), 400
+
+    skipped = active.get('skipped', 0)
+    if skipped > 0:
+        flash(f'{skipped} unsupported or corrupted file(s) were skipped.', 'warning')
+
+    current_batch = _get_valid_batch_files()
+    if len(saved_filenames) == 1 and not current_batch:
+        return jsonify({'redirect': url_for('main.result', filename=saved_filenames[0])})
+
+    session['batch_files'] = current_batch + saved_filenames
+    return jsonify({'redirect': url_for('main.batch_result')})
+
+
+@main.route('/upload/abort', methods=['POST'])
+def upload_abort():
+    """Cancels an active chunked upload and cleans up any partial files."""
+    payload = request.get_json(silent=True) or {}
+    upload_token = payload.get('upload_token', '')
+    active = session.get('active_upload')
+
+    if isinstance(active, dict) and active.get('token'):
+        if not upload_token or upload_token == active.get('token'):
+            _cleanup_chunk_parts(active['token'])
+            for fname in active.get('files', []):
+                ImageHandler.delete_file(fname)
+                _sync_session_filename(fname, new_filename=None)
+            session.pop('active_upload', None)
+
+    return jsonify({'status': 'aborted'})
 
 
 @main.route('/about')

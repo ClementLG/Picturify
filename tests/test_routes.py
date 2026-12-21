@@ -309,6 +309,87 @@ class TestRoutes(unittest.TestCase):
         self.assertEqual(resp.status_code, 302)
         self.assertNotIn('evil.example', resp.location)
 
+    def test_chunked_upload_reassembly_idempotent_retry_and_abort(self):
+        """Chunked upload must reassemble multi-chunk photos losslessly, tolerate retried chunks, and clean up on abort."""
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'chunk_src.jpg')
+        exif_dict = {'0th': {piexif.ImageIFD.Make: b'Nikon', piexif.ImageIFD.Model: b'Z8'}}
+        create_dummy_image(src, format='JPEG', size=(240, 180), exif_data=exif_dict, icc_profile=get_srgb_icc_profile())
+        raw_bytes = open(src, 'rb').read()
+        with Image.open(src) as orig:
+            orig_pixels = list(orig.getdata())
+        os.remove(src)
+
+        # 1. Init chunked upload
+        init_resp = self.client.post('/upload/init', json={'file_count': 1})
+        self.assertEqual(init_resp.status_code, 200)
+        token = init_resp.get_json()['upload_token']
+
+        # Split photo into 3 tiny chunks and intentionally RETRY chunk 1 twice (simulating slow/flaky link)
+        chunk_size = max(1, len(raw_bytes) // 3)
+        chunks = [raw_bytes[i:i + chunk_size] for i in range(0, len(raw_bytes), chunk_size)]
+        file_id = 'a' * 32
+
+        send_order = list(range(len(chunks)))
+        if len(chunks) > 1:
+            send_order.insert(1, 1)  # duplicate retry of chunk 1
+
+        saved_name = None
+        for idx in send_order:
+            r = self.client.post(
+                '/upload/chunk',
+                data={
+                    'upload_token': token,
+                    'file_id': file_id,
+                    'filename': 'big_photo.jpg',
+                    'chunk_index': str(idx),
+                    'total_chunks': str(len(chunks)),
+                    'chunk_size': str(chunk_size),
+                    'chunk': (io.BytesIO(chunks[idx]), 'chunk.bin'),
+                },
+                content_type='multipart/form-data',
+            )
+            self.assertEqual(r.status_code, 200)
+            body = r.get_json()
+            if idx == len(chunks) - 1:
+                self.assertEqual(body['status'], 'file_complete')
+                saved_name = body['filename']
+            else:
+                self.assertEqual(body['status'], 'chunk_ok')
+
+        self.assertIsNotNone(saved_name)
+
+        # 2. Complete upload -> returns redirect to /result/<saved_name> and pixels/EXIF are intact
+        done_resp = self.client.post('/upload/complete', json={'upload_token': token})
+        self.assertEqual(done_resp.status_code, 200)
+        redirect_url = done_resp.get_json()['redirect']
+        self.assertIn(f'/result/{saved_name}', redirect_url)
+
+        saved_path = os.path.join(TestConfig.UPLOAD_FOLDER, saved_name)
+        with Image.open(saved_path) as img:
+            self.assertEqual(list(img.getdata()), orig_pixels)
+        self.assertEqual(get_exif_data(saved_path)['0th'][piexif.ImageIFD.Make], b'Nikon')
+
+        # 3. Abort cleans up partial .part files
+        init2 = self.client.post('/upload/init', json={'file_count': 1})
+        token2 = init2.get_json()['upload_token']
+        self.client.post(
+            '/upload/chunk',
+            data={
+                'upload_token': token2,
+                'file_id': 'b' * 32,
+                'filename': 'aborted.jpg',
+                'chunk_index': '0',
+                'total_chunks': '3',
+                'chunk_size': str(chunk_size),
+                'chunk': (io.BytesIO(chunks[0]), 'chunk.bin'),
+            },
+            content_type='multipart/form-data',
+        )
+        abort_resp = self.client.post('/upload/abort', json={'upload_token': token2})
+        self.assertEqual(abort_resp.status_code, 200)
+        remaining_parts = [f for f in os.listdir(TestConfig.UPLOAD_FOLDER) if f.endswith('.part')]
+        self.assertEqual(remaining_parts, [])
+
 
 if __name__ == '__main__':
     unittest.main()

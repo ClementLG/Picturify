@@ -48,11 +48,43 @@ class ImageHandler:
         if not file or not file.filename or not ImageHandler.allowed_file(file.filename):
             return None
 
+        upload_folder = current_app.config['UPLOAD_FOLDER']
+        os.makedirs(upload_folder, exist_ok=True)
+        temp_path = os.path.join(upload_folder, f".tmp_upload_{uuid.uuid4().hex}")
+        try:
+            file.save(temp_path)
+        except Exception as e:
+            logger.error(f"Error saving uploaded file: {e}")
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+            return None
+
+        return ImageHandler.save_image_from_path(temp_path, file.filename)
+
+    @staticmethod
+    def save_image_from_path(source_temp_path, original_filename):
+        """
+        Validates, converts (if HEIC/HEIF), and commits a temporary uploaded file
+        into UPLOAD_FOLDER. Always removes `source_temp_path` when done.
+        """
+        if not source_temp_path or not os.path.isfile(source_temp_path):
+            return None
+
+        if not original_filename or not ImageHandler.allowed_file(original_filename):
+            try:
+                os.remove(source_temp_path)
+            except OSError:
+                pass
+            return None
+
         ImageHandler.enforce_storage_limit()
 
         # Extract extension BEFORE secure_filename so non-ASCII stems (e.g. "éé.jpg") don't break
-        original_ext = file.filename.rsplit('.', 1)[1].lower()
-        safe_name = secure_filename(file.filename)
+        original_ext = original_filename.rsplit('.', 1)[1].lower()
+        safe_name = secure_filename(original_filename)
         if not safe_name or '.' not in safe_name:
             safe_name = f"image.{original_ext}"
 
@@ -68,14 +100,11 @@ class ImageHandler:
         if ext in ('heic', 'heif'):
             unique_filename = f"{unique_id}_{stem}.jpg"
             file_path = os.path.join(upload_folder, unique_filename)
-            temp_path = os.path.join(upload_folder, f".tmp_{unique_id}.{ext}")
-
             try:
-                file.save(temp_path)
                 quality = current_app.config.get('IMAGE_QUALITY', 100)
                 subsampling = current_app.config.get('IMAGE_SUBSAMPLING', 0)
 
-                with Image.open(temp_path) as img:
+                with Image.open(source_temp_path) as img:
                     exif_bytes = img.info.get('exif')
                     img_to_save, save_kwargs = build_save_kwargs(
                         img,
@@ -94,18 +123,23 @@ class ImageHandler:
                         pass
                 return None
             finally:
-                if os.path.exists(temp_path):
+                if os.path.exists(source_temp_path):
                     try:
-                        os.remove(temp_path)
+                        os.remove(source_temp_path)
                     except OSError:
                         pass
         else:
             unique_filename = f"{unique_id}_{stem}.{ext}"
             file_path = os.path.join(upload_folder, unique_filename)
             try:
-                file.save(file_path)
+                os.replace(source_temp_path, file_path)
             except Exception as e:
-                logger.error(f"Error saving uploaded file: {e}")
+                logger.error(f"Error committing uploaded file: {e}")
+                if os.path.exists(source_temp_path):
+                    try:
+                        os.remove(source_temp_path)
+                    except OSError:
+                        pass
                 return None
 
         # Deep verification using Pillow (detects corrupt, spoofed, non-raster, or pixel-bomb files)
