@@ -513,6 +513,183 @@ class TestServices(unittest.TestCase):
         opt_xmp = ExifManager.keep_only_tags(xmp_only, MetadataTemplates.get_template('privacy'))
         self.assertEqual(ExifManager.get_exif_data(opt_xmp), {})
 
+    def test_avif_full_support_with_exif_alpha_and_icc(self):
+        """AVIF photos must upload, read/edit/purify EXIF, and preserve alpha & ICC."""
+        buf = io.BytesIO()
+        img = Image.new('RGBA', (64, 48), (30, 120, 210, 180))
+        exif_bytes = piexif.dump({'0th': {piexif.ImageIFD.Make: b'Sony', piexif.ImageIFD.Artist: b'AvifUser'}})
+        img.save(buf, format='AVIF', quality=95, exif=exif_bytes, icc_profile=self.icc)
+        buf.seek(0)
+
+        saved = ImageHandler.save_image(FileStorage(stream=buf, filename='photo.avif', content_type='image/avif'))
+        self.assertIsNotNone(saved)
+        path = ImageHandler.get_path(saved)
+        self.assertEqual(ImageHandler.get_mime_type(path), 'image/avif')
+        self.assertEqual(ExifManager.get_exif_data(path).get('Make'), 'Sony')
+
+        purified = ExifManager.remove_exif(path)
+        self.assertIsNotNone(purified)
+        self.assertEqual(ExifManager.get_exif_data(purified), {})
+        with Image.open(purified) as out:
+            self.assertEqual(out.format, 'AVIF')
+            self.assertEqual(out.mode, 'RGBA')
+            self.assertEqual(out.info.get('icc_profile'), self.icc)
+
+    def test_raw_cr3_and_dng_extraction_preserves_exif_gps_and_xmp(self):
+        """Pure-Python RAW handler must extract preview + EXIF/GPS/XMP from Canon CR3 and DNG."""
+        import struct
+        from app.services.raw_handler import _CR3_CANON_META_UUID, _CR3_XMP_UUID
+
+        def box(btype, payload):
+            return struct.pack('>I', 8 + len(payload)) + btype + payload
+
+        def build_tiff_ifd0(entries):
+            """Builds a minimal little-endian TIFF IFD0 block like Canon CR3 CMT1/CMT2/CMT4."""
+            # entries: list of (tag_id, ftype, fcount, raw_bytes)
+            header = b'II' + struct.pack('<HI', 42, 8)
+            ifd = bytearray(struct.pack('<H', len(entries)))
+            extra = bytearray()
+            base_extra_offset = 8 + 2 + len(entries) * 12 + 4
+            for tid, ftype, fcount, raw_val in entries:
+                if len(raw_val) <= 4:
+                    padded = raw_val + b'\x00' * (4 - len(raw_val))
+                    ifd.extend(struct.pack('<HHI', tid, ftype, fcount) + padded)
+                else:
+                    off = base_extra_offset + len(extra)
+                    ifd.extend(struct.pack('<HHII', tid, ftype, fcount, off))
+                    extra.extend(raw_val)
+            ifd.extend(struct.pack('<I', 0))  # next IFD = 0
+            return header + bytes(ifd) + bytes(extra)
+
+        # Build a valid Canon CR3 ISOBMFF binary with CMT1/CMT2/CMT4 + PRVW JPEG + XMP uuid
+        cmt1 = build_tiff_ifd0([
+            (271, 2, 6, b'Canon\x00'),
+            (272, 2, 13, b'Canon EOS R6\x00'),
+        ])
+        cmt2 = build_tiff_ifd0([
+            (34855, 3, 1, struct.pack('<H', 800)),  # ISOSpeedRatings = 800
+        ])
+        cmt4 = build_tiff_ifd0([
+            (1, 2, 2, b'N\x00'),
+            (2, 5, 3, struct.pack('<6I', 48, 1, 51, 1, 2400, 100)),
+            (3, 2, 2, b'E\x00'),
+            (4, 5, 3, struct.pack('<6I', 2, 1, 21, 1, 800, 100)),
+        ])
+
+        prev_buf = io.BytesIO()
+        Image.new('RGB', (160, 120), (80, 140, 200)).save(prev_buf, format='JPEG', quality=90)
+        prvw_payload = b'\x00' * 16 + prev_buf.getvalue()
+
+        canon_uuid = box(
+            b'uuid',
+            _CR3_CANON_META_UUID + box(b'CMT1', cmt1) + box(b'CMT2', cmt2) + box(b'CMT4', cmt4) + box(b'PRVW', prvw_payload),
+        )
+        xmp_xml = (
+            b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            b'<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="Canon Digital Photo Professional"/>'
+            b'</rdf:RDF></x:xmpmeta>'
+        )
+        xmp_uuid = box(b'uuid', _CR3_XMP_UUID + xmp_xml)
+        cr3_bytes = box(b'ftyp', b'crx \x00\x00\x00\x01crx isom') + box(b'moov', canon_uuid) + xmp_uuid
+
+        saved_cr3 = ImageHandler.save_image(FileStorage(stream=io.BytesIO(cr3_bytes), filename='IMG_0001.CR3'))
+        self.assertIsNotNone(saved_cr3)
+        cr3_path = ImageHandler.get_path(saved_cr3)
+        meta = ExifManager.get_exif_data(cr3_path)
+        self.assertEqual(meta.get('Make'), 'Canon')
+        self.assertEqual(meta.get('Model'), 'Canon EOS R6')
+        self.assertEqual(meta.get('ISOSpeedRatings'), 800)
+        self.assertIn('XMP', meta)
+        lat, lon = ExifManager.get_lat_lon(meta)
+        self.assertAlmostEqual(lat, 48.8567, places=3)
+        self.assertAlmostEqual(lon, 2.3522, places=3)
+
+        # Also test TIFF-based .DNG extraction
+        dng_buf = io.BytesIO()
+        dng_exif = piexif.dump({'0th': {piexif.ImageIFD.Make: b'Leica', piexif.ImageIFD.Model: b'M11'}})
+        Image.new('RGB', (100, 80), (40, 90, 150)).save(dng_buf, format='TIFF', exif=dng_exif)
+        dng_buf.seek(0)
+        saved_dng = ImageHandler.save_image(FileStorage(stream=dng_buf, filename='shot.dng'))
+        self.assertIsNotNone(saved_dng)
+        self.assertEqual(ExifManager.get_exif_data(ImageHandler.get_path(saved_dng)).get('Make'), 'Leica')
+
+    def test_gps_fuzzing_lossless_and_privacy_audit_and_detailed_xmp_iptc(self):
+        """GPS fuzzing shifts coords within radius losslessly, strips altitude/XMP GPS, and Privacy Audit scores leaks."""
+        import math
+        from app.services.lossless_io import extract_detailed_xmp_iptc
+        from app.services.privacy_audit import PrivacyAudit
+
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'gps_fuzz.jpg')
+        exif_dict = {
+            '0th': {piexif.ImageIFD.Make: b'Canon', piexif.ImageIFD.Software: b'Lightroom'},
+            'Exif': {piexif.ExifIFD.BodySerialNumber: b'999888777'},
+            'GPS': {
+                piexif.GPSIFD.GPSLatitude: ((48, 1), (51, 1), (2400, 100)),
+                piexif.GPSIFD.GPSLatitudeRef: b'N',
+                piexif.GPSIFD.GPSLongitude: ((2, 1), (21, 1), (800, 100)),
+                piexif.GPSIFD.GPSLongitudeRef: b'E',
+                piexif.GPSIFD.GPSAltitude: (120, 1),
+            },
+        }
+        create_dummy_image(src, format='JPEG', size=(100, 80), exif_data=exif_dict, icc_profile=self.icc)
+
+        with Image.open(src) as orig:
+            orig_pixels = list(orig.getdata())
+
+        # Privacy Audit before clean: high risk (GPS + SerialNumber)
+        exif_before = ExifManager.get_exif_data(src)
+        lat0, lon0 = ExifManager.get_lat_lon(exif_before)
+        audit_before = PrivacyAudit.analyze(exif_before, extract_detailed_xmp_iptc(src), lat0, lon0)
+        self.assertEqual(audit_before['level'], 'high')
+        self.assertLess(audit_before['score'], 50)
+        self.assertIn('GPSInfo', audit_before['sensitive_tags'])
+        self.assertIn('BodySerialNumber', audit_before['sensitive_tags'])
+
+        # Fuzz GPS within 5 km -> lossless pixels, shifted coordinates, altitude stripped
+        fuzzed = ExifManager.fuzz_gps(src, radius_km=5.0)
+        self.assertIsNotNone(fuzzed)
+        with Image.open(fuzzed) as img:
+            self.assertEqual(list(img.getdata()), orig_pixels)
+            self.assertEqual(img.info.get('icc_profile'), self.icc)
+
+        exif_after = ExifManager.get_exif_data(fuzzed)
+        lat1, lon1 = ExifManager.get_lat_lon(exif_after)
+        self.assertIsNotNone(lat1)
+        self.assertNotIn('GPSAltitude', exif_after.get('GPSInfo', {}))
+        # Approximate distance in km must be > 0.5 km and <= 5.5 km
+        dist_km = math.hypot((lat1 - lat0) * 111.32, (lon1 - lon0) * 111.32 * math.cos(math.radians(lat0)))
+        self.assertGreater(dist_km, 0.5)
+        self.assertLessEqual(dist_km, 5.5)
+
+        # Purified image gets score 100 / clean
+        pur = ExifManager.remove_exif(fuzzed)
+        audit_clean = PrivacyAudit.analyze(ExifManager.get_exif_data(pur), extract_detailed_xmp_iptc(pur), None, None)
+        self.assertEqual(audit_clean['score'], 100)
+        self.assertEqual(audit_clean['level'], 'clean')
+
+    def test_advanced_watermark_tile_color_and_png_logo(self):
+        """Advanced watermark supports diagonal tiling, custom color, scale, and transparent PNG logo."""
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'wm_base.png')
+        create_dummy_image(src, format='PNG', size=(240, 180), mode='RGBA', icc_profile=self.icc)
+
+        logo_buf = io.BytesIO()
+        Image.new('RGBA', (40, 40), (255, 0, 0, 200)).save(logo_buf, format='PNG')
+        logo_buf.seek(0)
+
+        out = WatermarkManager.apply_watermark(
+            src,
+            text='© Picturify',
+            position='tile',
+            opacity=0.6,
+            color='#ff3366',
+            scale='large',
+            logo_stream=logo_buf,
+        )
+        self.assertIsNotNone(out)
+        with Image.open(out) as img:
+            self.assertEqual(img.mode, 'RGBA')
+            self.assertEqual(img.info.get('icc_profile'), self.icc)
+
 
 if __name__ == '__main__':
     unittest.main()

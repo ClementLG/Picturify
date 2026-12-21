@@ -6,6 +6,8 @@ from flask import current_app, jsonify, request, send_file
 from app.api import api
 from app.services.exif_manager import ExifManager
 from app.services.image_handler import ImageHandler
+from app.services.lossless_io import extract_detailed_xmp_iptc
+from app.services.privacy_audit import PrivacyAudit
 from app.services.rate_limiter import rate_limit
 
 
@@ -31,7 +33,9 @@ def analyze():
     file_path = ImageHandler.get_path(filename)
     try:
         exif_data = ExifManager.get_exif_data(file_path)
+        extra_metadata = extract_detailed_xmp_iptc(file_path)
         lat, lon = ExifManager.get_lat_lon(exif_data)
+        privacy_audit = PrivacyAudit.analyze(exif_data, extra_metadata, lat, lon)
         image_info = ImageHandler.get_image_info(file_path)
         display_name = ImageHandler.get_display_name(filename)
     finally:
@@ -49,6 +53,9 @@ def analyze():
             'has_icc': image_info['has_icc'],
         },
         'gps': {'lat': lat, 'lon': lon} if (lat is not None and lon is not None) else None,
+        'privacy_audit': privacy_audit,
+        'xmp': extra_metadata.get('xmp', {}),
+        'iptc': extra_metadata.get('iptc', {}),
         'exif_data': exif_data,
     })
 

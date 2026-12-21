@@ -1,5 +1,9 @@
 {% extends "base.html" %}
 
+{% block head %}
+<script src="{{ url_for('static', filename='js/result_tools.js') }}" defer></script>
+{% endblock %}
+
 {% block content %}
 <div class="container fade-in-up">
     <!-- Header -->
@@ -55,6 +59,18 @@
                 </button>
             </form>
 
+            <!-- Fuzz GPS All -->
+            <form action="{{ url_for('main.batch_action') }}" method="POST" style="margin-right:0.5rem;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="action" value="fuzz_gps">
+                <input type="hidden" name="radius_km" value="5">
+                <input type="hidden" name="quality" class="batch-quality-input" value="100">
+                <button type="submit" class="button is-warning is-light is-small">
+                    <span class="icon"><i class="fas fa-random"></i></span>
+                    <span>Fuzz GPS (~5 km)</span>
+                </button>
+            </form>
+
             <!-- Template Actions -->
             {% for t in template_list %}
             <form action="{{ url_for('main.batch_action') }}" method="POST" style="margin-right:0.5rem;">
@@ -67,6 +83,9 @@
                 </button>
             </form>
             {% endfor %}
+
+            <!-- Saved Custom Templates (hydrated from localStorage) -->
+            <div id="batch-custom-templates" class="is-flex is-flex-wrap-wrap"></div>
         </div>
     </div>
 

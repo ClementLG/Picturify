@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import io
+import json
 import os
 import re
 import secrets
@@ -22,7 +23,9 @@ from PIL import Image
 from app.main import main
 from app.services.exif_manager import ExifManager, build_save_kwargs
 from app.services.image_handler import ImageHandler
+from app.services.lossless_io import extract_detailed_xmp_iptc
 from app.services.metadata_templates import MetadataTemplates
+from app.services.privacy_audit import PrivacyAudit
 from app.services.rate_limiter import rate_limit, rate_limiter
 from app.services.storage_manager import StorageManager
 from app.services.watermark_manager import WatermarkManager
@@ -468,7 +471,9 @@ def result(filename):
     StorageManager.touch(file_path)
 
     exif_data = ExifManager.get_exif_data(file_path)
+    extra_metadata = extract_detailed_xmp_iptc(file_path)
     lat, lon = ExifManager.get_lat_lon(exif_data)
+    privacy_audit = PrivacyAudit.analyze(exif_data, extra_metadata, lat, lon)
     gps_info = exif_data.get('GPSInfo')
     image_info = ImageHandler.get_image_info(file_path)
     display_name = ImageHandler.get_display_name(filename)
@@ -483,11 +488,14 @@ def result(filename):
         stage_class=stage_class,
         image_info=image_info,
         exif_data=exif_data,
+        extra_metadata=extra_metadata,
+        privacy_audit=privacy_audit,
         gps_info=gps_info,
         lat=lat,
         lon=lon,
         trigger_download=trigger_download,
         template_list=MetadataTemplates.list_templates(),
+        tag_groups=MetadataTemplates.TAG_GROUPS,
     )
 
 
@@ -573,6 +581,33 @@ def purify(filename):
     return redirect(url_for('main.result', filename=filename))
 
 
+@main.route('/fuzz_gps/<filename>', methods=['POST'])
+@rate_limit('action', 'RATE_LIMIT_ACTION_PER_MIN', default_limit=60)
+def fuzz_gps(filename):
+    ImageHandler.maybe_cleanup()
+    file_path = _get_owned_file_path(filename)
+    if not file_path:
+        flash('File not found.', 'warning')
+        return redirect(url_for('main.index'))
+
+    try:
+        radius_km = float(request.form.get('radius_km', 5.0))
+    except (TypeError, ValueError):
+        radius_km = 5.0
+    radius_km = max(0.1, min(100.0, radius_km))
+
+    quality = _parse_quality(request.form.get('quality', current_app.config['IMAGE_QUALITY']))
+    fuzzed_path = ExifManager.fuzz_gps(file_path, radius_km=radius_km, quality=quality)
+
+    if fuzzed_path:
+        fuzzed_filename = _finalize_file_replacement(filename, fuzzed_path)
+        flash(f'GPS coordinates fuzzed within ~{radius_km:g} km losslessly.', 'success')
+        return redirect(url_for('main.result', filename=fuzzed_filename))
+
+    flash('No GPS coordinates found to fuzz.', 'warning')
+    return redirect(url_for('main.result', filename=filename))
+
+
 @main.route('/apply_template/<filename>', methods=['POST'])
 @rate_limit('action', 'RATE_LIMIT_ACTION_PER_MIN', default_limit=60)
 def apply_template(filename):
@@ -582,13 +617,25 @@ def apply_template(filename):
         flash('File not found.', 'warning')
         return redirect(url_for('main.index'))
 
-    template_name = request.form.get('template_name')
-    if not template_name:
-        flash('No template selected.', 'warning')
-        return redirect(url_for('main.result', filename=filename))
+    template_name = (request.form.get('template_name') or '').strip()
+    raw_custom_tags = request.form.get('custom_tags')
+    label = template_name.capitalize()
 
-    kept_tags = MetadataTemplates.get_template(template_name)
-    if not kept_tags:
+    if template_name == '__custom__' or raw_custom_tags:
+        try:
+            parsed = json.loads(raw_custom_tags or '[]')
+        except (TypeError, ValueError):
+            parsed = []
+        kept_tags = MetadataTemplates.sanitize_custom_tags(parsed)
+        custom_label = (request.form.get('custom_template_name') or 'Custom').strip()[:40]
+        label = custom_label or 'Custom'
+    else:
+        if not template_name:
+            flash('No template selected.', 'warning')
+            return redirect(url_for('main.result', filename=filename))
+        kept_tags = MetadataTemplates.get_template(template_name)
+
+    if kept_tags is None:
         flash('Invalid template selected.', 'warning')
         return redirect(url_for('main.result', filename=filename))
 
@@ -597,7 +644,7 @@ def apply_template(filename):
 
     if optimized_path:
         optimized_filename = _finalize_file_replacement(filename, optimized_path)
-        flash(f'Metadata optimized for {template_name.capitalize()} mode!', 'success')
+        flash(f'Metadata optimized for {label} mode!', 'success')
         return redirect(url_for('main.result', filename=optimized_filename))
 
     flash('Error processing file with template.', 'danger')
@@ -667,19 +714,31 @@ def watermark(filename):
 
     text = (request.form.get('watermark_text') or '').strip()
     position = request.form.get('watermark_position', 'bottom-right')
+    color = request.form.get('watermark_color', '#ffffff')
+    scale = request.form.get('watermark_scale', 'medium')
     try:
         opacity = float(request.form.get('watermark_opacity', 0.5))
     except (TypeError, ValueError):
         opacity = 0.5
 
+    logo_file = request.files.get('watermark_logo')
+    logo_stream = logo_file.stream if (logo_file and logo_file.filename) else None
+
     quality = _parse_quality(request.form.get('quality', current_app.config['IMAGE_QUALITY']))
 
-    if not text:
-        flash('Watermark text is required.', 'warning')
+    if not text and logo_stream is None:
+        flash('Watermark text or PNG logo is required.', 'warning')
         return redirect(url_for('main.result', filename=filename))
 
     watermarked_path = WatermarkManager.apply_watermark(
-        file_path, text, position=position, opacity=opacity, quality=quality
+        file_path,
+        text=text,
+        position=position,
+        opacity=opacity,
+        quality=quality,
+        color=color,
+        scale=scale,
+        logo_stream=logo_stream,
     )
 
     if watermarked_path:
@@ -762,6 +821,36 @@ def batch_action():
             return fname, out
 
         label = f'Optimized ({template_name.capitalize()})'
+    elif action == 'custom_template':
+        try:
+            parsed = json.loads(request.form.get('custom_tags') or '[]')
+        except (TypeError, ValueError):
+            parsed = []
+        kept_tags = MetadataTemplates.sanitize_custom_tags(parsed)
+        custom_label = (request.form.get('custom_template_name') or 'Custom').strip()[:40]
+
+        def worker(item):
+            fname, fpath = item
+            out = ExifManager.keep_only_tags(
+                fpath, kept_tags, quality=quality, subsampling=subsampling
+            )
+            return fname, out
+
+        label = f'Optimized ({custom_label})'
+    elif action == 'fuzz_gps':
+        try:
+            radius_km = float(request.form.get('radius_km', 5.0))
+        except (TypeError, ValueError):
+            radius_km = 5.0
+
+        def worker(item):
+            fname, fpath = item
+            out = ExifManager.fuzz_gps(
+                fpath, radius_km=radius_km, quality=quality, subsampling=subsampling
+            )
+            return fname, out
+
+        label = f'Fuzzed GPS (~{radius_km:g} km)'
     else:
         flash('Unknown batch action.', 'warning')
         return redirect(url_for('main.batch_result'))

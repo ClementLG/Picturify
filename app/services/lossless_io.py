@@ -469,6 +469,201 @@ def inspect_jpeg_extra_metadata(source_path):
     return extra
 
 
+_IPTC_DATASET_LABELS = {
+    5: 'ObjectName',
+    25: 'Keywords',
+    55: 'DateCreated',
+    60: 'TimeCreated',
+    65: 'OriginatingProgram',
+    70: 'ProgramVersion',
+    80: 'By-line',
+    85: 'By-lineTitle',
+    90: 'City',
+    92: 'Sublocation',
+    95: 'Province/State',
+    100: 'CountryCode',
+    101: 'Country',
+    105: 'Headline',
+    110: 'Credit',
+    115: 'Source',
+    116: 'CopyrightNotice',
+    120: 'Caption',
+}
+
+_XMP_INTERESTING_FIELDS = (
+    'CreatorTool', 'Software', 'RawFileName', 'Rating', 'Label',
+    'CreateDate', 'ModifyDate', 'DateCreated', 'MetadataDate',
+    'Make', 'Model', 'Lens', 'LensModel', 'SerialNumber', 'OwnerName',
+    'City', 'State', 'Country', 'Credit', 'Source', 'Headline',
+)
+
+
+def _parse_iptc_iim_dict(iim_bytes):
+    """Parses IPTC IIM Record 2 datasets into a readable dictionary."""
+    result = {}
+    pos = 0
+    n = len(iim_bytes)
+    while pos + 5 <= n:
+        if iim_bytes[pos] != 0x1C:
+            break
+        record = iim_bytes[pos + 1]
+        dataset = iim_bytes[pos + 2]
+        size_field = struct.unpack('>H', iim_bytes[pos + 3:pos + 5])[0]
+        header_len = 5
+        if size_field & 0x8000:
+            ext_len_bytes = size_field & 0x7FFF
+            if pos + 5 + ext_len_bytes > n:
+                break
+            data_len = int.from_bytes(iim_bytes[pos + 5:pos + 5 + ext_len_bytes], 'big')
+            header_len = 5 + ext_len_bytes
+        else:
+            data_len = size_field
+        end = pos + header_len + data_len
+        if end > n:
+            break
+
+        if record == 2 and dataset in _IPTC_DATASET_LABELS:
+            label = _IPTC_DATASET_LABELS[dataset]
+            raw_val = iim_bytes[pos + header_len:end]
+            try:
+                val = raw_val.decode('utf-8').strip('\x00 ')
+            except UnicodeDecodeError:
+                val = raw_val.decode('latin-1', errors='replace').strip('\x00 ')
+            if val:
+                if label == 'Keywords':
+                    result.setdefault('Keywords', []).append(val)
+                else:
+                    result[label] = val
+        pos = end
+    return result
+
+
+def _parse_app13_iptc(app13_payload):
+    if not app13_payload or not app13_payload.startswith(PHOTOSHOP_IRB_HEADER):
+        return {}
+    pos = len(PHOTOSHOP_IRB_HEADER)
+    n = len(app13_payload)
+    while pos + 12 <= n:
+        if app13_payload[pos:pos + 4] != b'8BIM':
+            break
+        res_id = struct.unpack('>H', app13_payload[pos + 4:pos + 6])[0]
+        name_len = app13_payload[pos + 6]
+        padded_name_len = (1 + name_len + 1) & ~1
+        size_offset = pos + 6 + padded_name_len
+        if size_offset + 4 > n:
+            break
+        res_size = struct.unpack('>I', app13_payload[size_offset:size_offset + 4])[0]
+        data_start = size_offset + 4
+        data_end = data_start + res_size
+        if data_end > n:
+            break
+        if res_id == 0x0404:
+            return _parse_iptc_iim_dict(app13_payload[data_start:data_end])
+        pos = data_end + (res_size & 1)
+    return {}
+
+
+def _parse_xmp_xml_details(xml_text):
+    """Extracts structured fields from an XMP XML packet safely."""
+    details = {}
+    if not xml_text or '<!DOCTYPE' in xml_text.upper() or '<!ENTITY' in xml_text.upper():
+        return details
+
+    xml_slice = _extract_xmp_xml_slice(xml_text)
+    try:
+        root = ET.fromstring(xml_slice)
+    except ET.ParseError:
+        return details
+
+    crs_ns = 'http://ns.adobe.com/camera-raw-settings/1.0/'
+    crs_count = 0
+    history_count = 0
+
+    for elem in root.iter():
+        local = _xml_local_name(elem.tag)
+
+        # Count Lightroom/Camera Raw develop settings
+        for attr_k, attr_v in elem.attrib.items():
+            a_local = _xml_local_name(attr_k)
+            if crs_ns in attr_k:
+                crs_count += 1
+            if a_local in _XMP_INTERESTING_FIELDS and attr_v and attr_v.strip():
+                details.setdefault(a_local, attr_v.strip())
+
+        if crs_ns in elem.tag:
+            crs_count += 1
+
+        if local == 'History':
+            history_count += sum(1 for child in elem.iter() if _xml_local_name(child.tag) == 'li')
+        elif local in ('creator', 'rights', 'description', 'subject'):
+            items = [
+                child.text.strip()
+                for child in elem.iter()
+                if _xml_local_name(child.tag) == 'li' and child.text and child.text.strip()
+            ]
+            if items:
+                key_map = {
+                    'creator': 'Creator',
+                    'rights': 'Rights',
+                    'description': 'Description',
+                    'subject': 'Keywords',
+                }
+                details[key_map[local]] = items if local == 'subject' else ', '.join(items)
+        elif local in _XMP_INTERESTING_FIELDS and elem.text and elem.text.strip():
+            details.setdefault(local, elem.text.strip())
+
+    if history_count > 0:
+        details['EditHistoryEntries'] = history_count
+    if crs_count > 0:
+        details['CameraRawSettings'] = f"{crs_count} develop tag(s)"
+
+    return details
+
+
+def extract_detailed_xmp_iptc(source_path):
+    """
+    Returns detailed structured XMP and IPTC metadata dictionaries plus raw byte sizes.
+    Works on JPEG segments (and Pillow-exposed XMP on PNG/WebP/TIFF/AVIF).
+    """
+    result = {'xmp': {}, 'iptc': {}, 'xmp_bytes': 0, 'iptc_bytes': 0}
+    try:
+        with open(source_path, 'rb') as f:
+            raw = f.read()
+    except OSError:
+        return result
+
+    if raw.startswith(b'\xFF\xD8'):
+        try:
+            segments, _ = _parse_jpeg_segments(raw)
+        except ValueError:
+            return result
+
+        for marker, payload in segments:
+            if payload is None:
+                continue
+            if marker == 0xE1 and payload.startswith(XMP_HEADER):
+                result['xmp_bytes'] += len(payload)
+                xml_text = payload[len(XMP_HEADER):].decode('utf-8', errors='replace')
+                result['xmp'].update(_parse_xmp_xml_details(xml_text))
+            elif marker == 0xE1 and payload.startswith(XMP_EXT_HEADER):
+                result['xmp_bytes'] += len(payload)
+            elif marker == 0xED:
+                result['iptc_bytes'] += len(payload)
+                result['iptc'].update(_parse_app13_iptc(payload))
+        return result
+
+    # Non-JPEG fallback (PNG/WebP/TIFF/AVIF XMP packet if embedded)
+    xmp_start = raw.find(b'<x:xmpmeta')
+    if xmp_start != -1:
+        xmp_end = raw.find(b'</x:xmpmeta>', xmp_start)
+        if xmp_end != -1 and (xmp_end - xmp_start) < 65_536:
+            xml_bytes = raw[xmp_start:xmp_end + len(b'</x:xmpmeta>')]
+            result['xmp_bytes'] = len(xml_bytes)
+            result['xmp'].update(_parse_xmp_xml_details(xml_bytes.decode('utf-8', errors='replace')))
+
+    return result
+
+
 def strip_jpeg_metadata_lossless(source_path, dest_path):
     """
     Losslessly removes EXIF, XMP, IPTC, comments, and hidden MPF thumbnails from a JPEG

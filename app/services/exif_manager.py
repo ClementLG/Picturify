@@ -2,6 +2,7 @@ from fractions import Fraction
 import logging
 import math
 import os
+import secrets
 
 from flask import current_app, has_app_context
 from PIL import ExifTags, Image, ImageOps
@@ -125,6 +126,8 @@ def build_save_kwargs(image, fmt, quality=100, subsampling=0, exif_bytes=None):
         else:
             save_kwargs['quality'] = quality
             save_kwargs['method'] = 4
+    elif fmt_upper == 'AVIF':
+        save_kwargs['quality'] = quality
     elif fmt_upper == 'TIFF':
         compression = image.info.get('compression')
         if compression and compression != 'raw':
@@ -782,6 +785,68 @@ class ExifManager:
             )
         except Exception as e:
             logger.error(f"Error optimizing EXIF tags on {source_path}: {e}")
+            return None
+
+    @staticmethod
+    def fuzz_gps(source_path, radius_km=5.0, dest_path=None, quality=None, subsampling=None):
+        """
+        Privacy-preserving GPS Location Fuzzing:
+        Shifts the photo's GPS coordinates by a cryptographically random offset
+        uniformly distributed within `radius_km` (0.1 - 100 km), strips secondary
+        high-precision GPS tags (altitude, timestamp, direction, speed), and scrubs
+        exact GPS from XMP — 100% losslessly on JPEG/WebP when quality == 100.
+        """
+        try:
+            radius_km = max(0.1, min(100.0, float(radius_km)))
+        except (TypeError, ValueError):
+            radius_km = 5.0
+
+        exif_data = ExifManager.get_exif_data(source_path)
+        lat, lon = ExifManager.get_lat_lon(exif_data)
+        if lat is None or lon is None:
+            return None
+
+        if dest_path is None:
+            dest_path = make_stage_dest_path(source_path, 'formatted_')
+
+        quality = _clamp_quality(quality)
+        subsampling = _clamp_subsampling(subsampling)
+
+        try:
+            # Uniform random point inside disk of radius `radius_km` (min 20% offset so never exact!)
+            u = 0.04 + 0.96 * (secrets.randbelow(10_000_000) / 10_000_000.0)
+            dist_km = radius_km * math.sqrt(u)
+            angle = 2.0 * math.pi * (secrets.randbelow(10_000_000) / 10_000_000.0)
+
+            d_lat = (dist_km * math.cos(angle)) / 111.32
+            cos_lat = max(0.05, math.cos(math.radians(lat)))
+            d_lon = (dist_km * math.sin(angle)) / (111.32 * cos_lat)
+
+            new_lat = max(-89.999, min(89.999, lat + d_lat))
+            new_lon = ((lon + d_lon + 180.0) % 360.0) - 180.0
+
+            exif_dict = ExifManager._load_piexif_from_image(source_path)
+            # Replace entire GPS IFD so altitude/timestamp/bearing cannot refine the location
+            exif_dict['GPS'] = {
+                piexif.GPSIFD.GPSVersionID: (2, 3, 0, 0),
+                piexif.GPSIFD.GPSLatitude: ExifManager._convert_to_dms(new_lat),
+                piexif.GPSIFD.GPSLatitudeRef: (b'N' if new_lat >= 0 else b'S'),
+                piexif.GPSIFD.GPSLongitude: ExifManager._convert_to_dms(new_lon),
+                piexif.GPSIFD.GPSLongitudeRef: (b'E' if new_lon >= 0 else b'W'),
+            }
+
+            exif_bytes = _safe_piexif_dump(exif_dict)
+            return ExifManager._save_with_optional_exif(
+                source_path=source_path,
+                dest_path=dest_path,
+                exif_bytes=exif_bytes,
+                quality=quality,
+                subsampling=subsampling,
+                strip_extra=False,
+                scrub_tags=['GPSInfo'],
+            )
+        except Exception as e:
+            logger.error(f"Error fuzzing GPS on {source_path}: {e}")
             return None
 
     @staticmethod

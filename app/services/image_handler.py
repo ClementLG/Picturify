@@ -10,6 +10,7 @@ from werkzeug.utils import secure_filename
 
 from app.services.exif_manager import STAGE_PREFIXES, build_save_kwargs
 from app.services.lossless_io import atomic_save_pil
+from app.services.raw_handler import RawHandler, is_raw_extension
 from app.services.storage_manager import StorageManager
 
 
@@ -28,6 +29,7 @@ FORMAT_TO_MIME = {
     'TIFF': 'image/tiff',
     'HEIF': 'image/heif',
     'HEIC': 'image/heic',
+    'AVIF': 'image/avif',
 }
 
 
@@ -93,7 +95,32 @@ class ImageHandler:
         upload_folder = current_app.config['UPLOAD_FOLDER']
         os.makedirs(upload_folder, exist_ok=True)
 
-        if ext in ('heic', 'heif'):
+        if is_raw_extension(ext):
+            unique_filename = f"{unique_id}_{stem}_{ext}.jpg"
+            file_path = os.path.join(upload_folder, unique_filename)
+            try:
+                quality = current_app.config.get('IMAGE_QUALITY', 100)
+                subsampling = current_app.config.get('IMAGE_SUBSAMPLING', 0)
+                extracted = RawHandler.extract_to_jpeg(
+                    source_temp_path, file_path, quality=quality, subsampling=subsampling
+                )
+                if not extracted:
+                    return None
+            except Exception as e:
+                logger.error(f"Error extracting RAW ({ext}): {e}")
+                if os.path.exists(file_path):
+                    try:
+                        os.remove(file_path)
+                    except OSError:
+                        pass
+                return None
+            finally:
+                if os.path.exists(source_temp_path):
+                    try:
+                        os.remove(source_temp_path)
+                    except OSError:
+                        pass
+        elif ext in ('heic', 'heif'):
             unique_filename = f"{unique_id}_{stem}.jpg"
             file_path = os.path.join(upload_folder, unique_filename)
             try:

@@ -11,20 +11,9 @@ from config import Config
 
 CONTENT_SECURITY_POLICY = {
     'default-src': ["'self'"],
-    'script-src': ["'self'", 'https://unpkg.com'],
-    'style-src': [
-        "'self'",
-        "'unsafe-inline'",
-        'https://fonts.googleapis.com',
-        'https://cdn.jsdelivr.net',
-        'https://cdnjs.cloudflare.com',
-        'https://unpkg.com',
-    ],
-    'font-src': [
-        "'self'",
-        'https://fonts.gstatic.com',
-        'https://cdnjs.cloudflare.com',
-    ],
+    'script-src': ["'self'"],
+    'style-src': ["'self'", "'unsafe-inline'"],
+    'font-src': ["'self'"],
     'img-src': [
         "'self'",
         'data:',

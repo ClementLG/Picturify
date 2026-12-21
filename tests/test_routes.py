@@ -467,6 +467,83 @@ class TestRoutes(unittest.TestCase):
         self.assertEqual(ka.status_code, 200)
         self.assertGreater(os.stat(fpath).st_mtime, old_time + 200)
 
+    def test_new_routes_fuzz_gps_custom_templates_logo_watermark_and_self_hosted_csp(self):
+        """Test /fuzz_gps, custom JSON template, PNG logo watermark, and strict self-only CSP without external CDNs."""
+        import json
+
+        # 1. Self-hosted CSP must have zero external script/style/font CDNs
+        home = self.client.get('/')
+        csp = home.headers.get('Content-Security-Policy', '')
+        for external in ('unpkg.com', 'jsdelivr.net', 'cdnjs.cloudflare.com', 'fonts.googleapis.com'):
+            self.assertNotIn(external, csp)
+        self.assertEqual(self.client.get('/static/vendor/bulma/bulma.min.css').status_code, 200)
+        self.assertEqual(self.client.get('/static/vendor/leaflet/leaflet.js').status_code, 200)
+
+        # 2. Upload photo with GPS + EXIF
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'full_feat.jpg')
+        exif_dict = {
+            '0th': {
+                piexif.ImageIFD.Make: b'Sony',
+                piexif.ImageIFD.Artist: b'Photographer',
+                piexif.ImageIFD.Software: b'Lightroom',
+            },
+            'GPS': {
+                piexif.GPSIFD.GPSLatitude: ((48, 1), (51, 1), (2400, 100)),
+                piexif.GPSIFD.GPSLatitudeRef: b'N',
+                piexif.GPSIFD.GPSLongitude: ((2, 1), (21, 1), (800, 100)),
+                piexif.GPSIFD.GPSLongitudeRef: b'E',
+            },
+        }
+        create_dummy_image(src, format='JPEG', size=(160, 120), exif_data=exif_dict)
+
+        with open(src, 'rb') as f:
+            up = self.client.post('/', data={'image': (f, 'full_feat.jpg')}, content_type='multipart/form-data')
+        fname = up.location.rsplit('/result/', 1)[1]
+
+        # Result page renders Privacy Audit card
+        page = self.client.get(f'/result/{fname}')
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b'Privacy Audit', page.data)
+        self.assertIn(b'Fuzz GPS', page.data)
+
+        # 3. Fuzz GPS route
+        fuzz_resp = self.client.post(f'/fuzz_gps/{fname}', data={'radius_km': '5'})
+        self.assertEqual(fuzz_resp.status_code, 302)
+        fname = fuzz_resp.location.rsplit('/result/', 1)[1]
+
+        # 4. Custom JSON template route (keep ONLY Artist)
+        tpl_resp = self.client.post(
+            f'/apply_template/{fname}',
+            data={
+                'template_name': '__custom__',
+                'custom_template_name': 'MyCustom',
+                'custom_tags': json.dumps(['Artist']),
+            },
+        )
+        self.assertEqual(tpl_resp.status_code, 302)
+        fname = tpl_resp.location.rsplit('/result/', 1)[1]
+        exif_after_tpl = get_exif_data(os.path.join(TestConfig.UPLOAD_FOLDER, fname))
+        self.assertIn(piexif.ImageIFD.Artist, exif_after_tpl['0th'])
+        self.assertNotIn(piexif.ImageIFD.Make, exif_after_tpl['0th'])
+
+        # 5. Advanced watermark with PNG logo + tile
+        logo_buf = io.BytesIO()
+        Image.new('RGBA', (24, 24), (255, 255, 255, 200)).save(logo_buf, format='PNG')
+        logo_buf.seek(0)
+        wm_resp = self.client.post(
+            f'/watermark/{fname}',
+            data={
+                'watermark_text': '© Test',
+                'watermark_position': 'tile',
+                'watermark_color': '#00ffcc',
+                'watermark_scale': 'small',
+                'watermark_opacity': '0.5',
+                'watermark_logo': (logo_buf, 'logo.png'),
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(wm_resp.status_code, 302)
+
 
 if __name__ == '__main__':
     unittest.main()

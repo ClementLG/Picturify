@@ -120,9 +120,12 @@ class Config:
     # Max single upload request / file size (default 150 MB)
     MAX_CONTENT_LENGTH = _get_mb_env_as_bytes('MAX_UPLOAD_MB', 'MAX_CONTENT_LENGTH', default_mb=150, min_mb=1)
 
-    # Allowed image extensions & matching Pillow formats (never SVG/PDF/EPS)
-    ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'tif', 'tiff', 'webp', 'heic', 'heif'}
-    ALLOWED_IMAGE_FORMATS = {'JPEG', 'PNG', 'WEBP', 'TIFF', 'HEIF'}
+    # Allowed image extensions (standard raster + AVIF + camera RAW) & Pillow formats
+    ALLOWED_EXTENSIONS = {
+        'png', 'jpg', 'jpeg', 'tif', 'tiff', 'webp', 'heic', 'heif', 'avif',
+        'dng', 'cr2', 'cr3', 'nef', 'arw', 'orf', 'rw2', 'raf', 'pef',
+    }
+    ALLOWED_IMAGE_FORMATS = {'JPEG', 'PNG', 'WEBP', 'TIFF', 'HEIF', 'AVIF'}
 
     # Anti-decompression-bomb pixel cap (default 50 MP — fits 45MP full-frame DSLRs)
     MAX_IMAGE_PIXELS = _get_int_env('MAX_IMAGE_PIXELS', 50_000_000, min_val=1_000_000, max_val=200_000_000)

@@ -25,10 +25,11 @@
                         <h3 class="title is-4 mb-2">Drop your image(s) here</h3>
                         <p class="is-size-6 has-text-grey mb-2 mt-2">or click to browse</p>
                         <p class="help has-text-grey-light is-size-7 mb-4">
-                            Supported: JPG, PNG, WEBP, HEIC/HEIF, TIFF (max {{ max_batch_size|default(10) }} files)
+                            Supported: JPG, PNG, WEBP, AVIF, HEIC, TIFF &amp; RAW (CR3, CR2, DNG, NEF, ARW, ORF, RW2, RAF) — max {{ max_batch_size|default(10) }} files
                         </p>
 
-                        <input type="file" name="image" accept=".jpg,.jpeg,.png,.webp,.tif,.tiff,.heic,.heif"
+                        <input type="file" name="image"
+                            accept=".jpg,.jpeg,.png,.webp,.avif,.tif,.tiff,.heic,.heif,.dng,.cr2,.cr3,.nef,.arw,.orf,.rw2,.raf,.pef"
                             id="file-upload" multiple>
                     </div>
 

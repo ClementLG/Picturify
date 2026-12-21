@@ -1,11 +1,10 @@
 {% extends "base.html" %}
 
 {% block head %}
-<!-- Leaflet Map (only loaded on result page) -->
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<!-- Self-hosted Leaflet Map (only loaded on result page) -->
+<link rel="stylesheet" href="{{ url_for('static', filename='vendor/leaflet/leaflet.css') }}">
+<script src="{{ url_for('static', filename='vendor/leaflet/leaflet.js') }}"></script>
+<script src="{{ url_for('static', filename='js/result_tools.js') }}" defer></script>
 {% endblock %}
 
 {% block content %}
@@ -36,9 +35,12 @@
         <div class="column is-4">
             <div class="card p-1 mb-5 sticky-card">
                 <div class="card-image">
-                    <figure class="image is-4by3 confirm-img" style="border-radius: 0.5rem; overflow: hidden;">
-                        <img src="{{ url_for('main.preview', filename=filename) }}?v={{ image_info.mtime }}"
+                    <figure class="image is-4by3 confirm-img" style="border-radius: 0.5rem; overflow: hidden; position: relative;">
+                        <img id="result-preview-img"
+                            src="{{ url_for('main.preview', filename=filename) }}?v={{ image_info.mtime }}"
                             alt="{{ display_name }}" class="preview-img">
+                        <canvas id="wm-preview-canvas"
+                            style="position: absolute; pointer-events: none; display: none;"></canvas>
                     </figure>
                 </div>
                 <div class="card-content">
@@ -100,43 +102,54 @@
                 </div>
             </div>
 
-            <!-- Smart Clean Card -->
+            <!-- Smart Clean & Custom Templates Card -->
             <div class="card mt-4 fade-in-up delay-100">
                 <header class="card-header">
                     <p class="card-header-title has-text-info">
                         <span class="icon mr-2"><i class="fas fa-magic"></i></span>
-                        Smart Clean
+                        Smart Clean &amp; Templates
                     </p>
                 </header>
                 <div class="card-content">
-                    <form action="{{ url_for('main.apply_template', filename=filename) }}" method="POST">
+                    <form action="{{ url_for('main.apply_template', filename=filename) }}" method="POST" id="template-form">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <input type="hidden" name="quality" value="100">
+                        <input type="hidden" name="custom_tags" id="custom-tags-input" value="">
+                        <input type="hidden" name="custom_template_name" id="custom-template-name-input" value="">
                         <div class="field">
                             <div class="control">
-                                <div class="select is-fullwidth">
-                                    <select name="template_name">
-                                        {% for t in template_list %}
-                                        <option value="{{ t }}">{{ t|capitalize }} Mode</option>
-                                        {% endfor %}
+                                <div class="select is-fullwidth is-small">
+                                    <select name="template_name" id="template-select">
+                                        <optgroup label="Built-in Modes">
+                                            {% for t in template_list %}
+                                            <option value="{{ t }}">{{ t|capitalize }} Mode</option>
+                                            {% endfor %}
+                                        </optgroup>
                                     </select>
                                 </div>
                             </div>
                         </div>
 
                         <div class="field">
-                            <button type="submit" class="button is-info is-light is-fullwidth">
+                            <button type="submit" class="button is-info is-light is-fullwidth is-small">
                                 <span>Optimize Metadata</span>
                             </button>
                         </div>
+                        <div class="field">
+                            <button type="button" id="open-custom-templates-btn"
+                                class="button is-white is-fullwidth is-small">
+                                <span class="icon is-small"><i class="fas fa-sliders-h"></i></span>
+                                <span>Custom Templates (JSON)</span>
+                            </button>
+                        </div>
                         <p class="help is-size-7 has-text-centered">
-                            Removes clutter losslessly while keeping useful tags for specific platforms.
+                            Keeps only chosen EXIF tags losslessly and strips XMP/IPTC clutter.
                         </p>
                     </form>
                 </div>
             </div>
 
-            <!-- Watermark Card -->
+            <!-- Advanced Watermark Card with Live Preview -->
             <div class="card mt-4 fade-in-up delay-100">
                 <header class="card-header">
                     <p class="card-header-title has-text-link">
@@ -145,52 +158,94 @@
                     </p>
                 </header>
                 <div class="card-content">
-                    <form action="{{ url_for('main.watermark', filename=filename) }}" method="POST">
+                    <form action="{{ url_for('main.watermark', filename=filename) }}" method="POST"
+                        enctype="multipart/form-data">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <input type="hidden" name="quality" value="100">
 
                         <div class="field">
-                            <label class="label is-small">Text</label>
+                            <label class="label is-small" for="wm-text">Text</label>
                             <div class="control">
-                                <input class="input is-small" type="text" name="watermark_text"
-                                    placeholder="e.g. © 2026 Me" maxlength="200" required>
-                            </div>
-                        </div>
-
-                        <div class="field is-horizontal">
-                            <div class="field-body">
-                                <div class="field">
-                                    <label class="label is-small">Position</label>
-                                    <div class="control">
-                                        <div class="select is-small is-fullwidth">
-                                            <select name="watermark_position">
-                                                <option value="center">Center</option>
-                                                <option value="bottom-right" selected>Bottom Right</option>
-                                                <option value="bottom-left">Bottom Left</option>
-                                                <option value="top-right">Top Right</option>
-                                                <option value="top-left">Top Left</option>
-                                            </select>
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="field">
-                                    <label class="label is-small">Opacity</label>
-                                    <div class="control">
-                                        <div class="select is-small is-fullwidth">
-                                            <select name="watermark_opacity">
-                                                <option value="0.3">30%</option>
-                                                <option value="0.5" selected>50%</option>
-                                                <option value="0.8">80%</option>
-                                                <option value="1.0">100%</option>
-                                            </select>
-                                        </div>
-                                    </div>
-                                </div>
+                                <input class="input is-small" type="text" name="watermark_text" id="wm-text"
+                                    placeholder="e.g. © 2026 Me" maxlength="200">
                             </div>
                         </div>
 
                         <div class="field">
-                            <button type="submit" class="button is-link is-light is-fullwidth">
+                            <label class="label is-small">Logo PNG (optional)</label>
+                            <div class="is-flex is-align-items-center">
+                                <div class="file is-small is-fullwidth">
+                                    <label class="file-label" style="width: 100%;">
+                                        <input class="file-input" type="file" name="watermark_logo" id="wm-logo"
+                                            accept=".png,.webp">
+                                        <span class="file-cta">
+                                            <span class="file-icon"><i class="fas fa-upload"></i></span>
+                                            <span class="file-label">PNG</span>
+                                        </span>
+                                        <span class="file-name is-ellipsis" id="wm-logo-name" style="flex: 1;">
+                                            Optional PNG logo...
+                                        </span>
+                                    </label>
+                                </div>
+                                <button type="button" id="wm-clear-logo"
+                                    class="button is-small is-danger is-light ml-1 is-hidden" title="Clear logo">
+                                    <i class="fas fa-times"></i>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="columns is-mobile is-multiline is-variable is-1 mb-1">
+                            <div class="column is-6">
+                                <label class="label is-small">Position</label>
+                                <div class="select is-small is-fullwidth">
+                                    <select name="watermark_position" id="wm-position">
+                                        <option value="bottom-right" selected>Bottom Right</option>
+                                        <option value="bottom-left">Bottom Left</option>
+                                        <option value="top-right">Top Right</option>
+                                        <option value="top-left">Top Left</option>
+                                        <option value="center">Center</option>
+                                        <option value="tile">Diagonal Tile</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="column is-6">
+                                <label class="label is-small">Opacity</label>
+                                <div class="select is-small is-fullwidth">
+                                    <select name="watermark_opacity" id="wm-opacity">
+                                        <option value="0.2">20%</option>
+                                        <option value="0.35">35%</option>
+                                        <option value="0.5" selected>50%</option>
+                                        <option value="0.75">75%</option>
+                                        <option value="1.0">100%</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="column is-6">
+                                <label class="label is-small">Size</label>
+                                <div class="select is-small is-fullwidth">
+                                    <select name="watermark_scale" id="wm-scale">
+                                        <option value="small">Small</option>
+                                        <option value="medium" selected>Medium</option>
+                                        <option value="large">Large</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="column is-6">
+                                <label class="label is-small" for="wm-color">Color</label>
+                                <input type="color" name="watermark_color" id="wm-color" value="#ffffff"
+                                    class="input is-small p-1" style="height: 30px; cursor: pointer;">
+                            </div>
+                        </div>
+
+                        <div class="field">
+                            <label class="checkbox is-size-7">
+                                <input type="checkbox" id="wm-live-toggle" checked>
+                                Live preview on photo
+                            </label>
+                        </div>
+
+                        <div class="field">
+                            <button type="submit" class="button is-link is-light is-fullwidth is-small">
                                 <span>Apply Watermark</span>
                             </button>
                         </div>
@@ -198,7 +253,7 @@
                 </div>
             </div>
 
-            <!-- View Map Card -->
+            <!-- View Map & GPS Fuzzing Card -->
             <div class="card mt-4 fade-in-up delay-100">
                 <header class="card-header">
                     <p class="card-header-title has-text-primary">
@@ -208,9 +263,35 @@
                 </header>
                 <div class="card-content p-0">
                     {% if lat is not none and lon is not none %}
-                    <div id="view-map" style="height: 250px; width: 100%;"></div>
-                    <div class="p-2 has-text-centered has-text-grey is-size-7">
-                        {{ "%.6f"|format(lat) }}, {{ "%.6f"|format(lon) }}
+                    <div id="view-map" style="height: 240px; width: 100%;"></div>
+                    <div class="p-3">
+                        <p class="has-text-centered has-text-grey is-size-7 mb-2">
+                            {{ "%.6f"|format(lat) }}, {{ "%.6f"|format(lon) }}
+                        </p>
+                        <form action="{{ url_for('main.fuzz_gps', filename=filename) }}" method="POST">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="quality" value="100">
+                            <label class="label is-small mb-1">Location Fuzzing (Privacy Radius)</label>
+                            <div class="field has-addons">
+                                <div class="control is-expanded">
+                                    <div class="select is-small is-fullwidth">
+                                        <select name="radius_km" id="fuzz-radius-select">
+                                            <option value="1">~1 km</option>
+                                            <option value="5" selected>~5 km (City)</option>
+                                            <option value="10">~10 km (Area)</option>
+                                            <option value="25">~25 km (Region)</option>
+                                        </select>
+                                    </div>
+                                </div>
+                                <div class="control">
+                                    <button type="submit" class="button is-small is-warning is-light"
+                                        title="Randomly shift GPS within chosen radius losslessly">
+                                        <span class="icon is-small"><i class="fas fa-random"></i></span>
+                                        <span>Fuzz GPS</span>
+                                    </button>
+                                </div>
+                            </div>
+                        </form>
                     </div>
                     {% else %}
                     <div class="p-4 has-text-centered has-text-grey is-size-7">
@@ -222,8 +303,148 @@
 
         </div>
 
-        <!-- Right Column: Data & Edit -->
+        <!-- Right Column: Privacy Audit, XMP/IPTC, Metadata Viewer & Editor -->
         <div class="column is-8">
+
+            <!-- Visual Privacy Audit Card -->
+            <div class="card mb-5 fade-in-up">
+                <header class="card-header level"
+                    style="box-shadow: none; border-bottom: 1px solid var(--input-border); padding-right: 1rem;">
+                    <p class="card-header-title level-left">
+                        <span class="icon mr-2"><i class="fas fa-shield-alt"></i></span>
+                        Privacy Audit
+                        <span class="tag {{ privacy_audit.color }} is-light is-rounded ml-3">
+                            {{ privacy_audit.score }}/100 &bull; {{ privacy_audit.label }}
+                        </span>
+                    </p>
+                    {% if privacy_audit.sensitive_tags %}
+                    <div class="level-right">
+                        <form action="{{ url_for('main.delete_selected', filename=filename) }}" method="POST">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+                            {% for tag in privacy_audit.sensitive_tags %}
+                            <input type="hidden" name="selected_tags" value="{{ tag }}" />
+                            {% endfor %}
+                            <button type="submit" class="button is-small is-danger is-light"
+                                title="Remove GPS, serial numbers, XMP, IPTC, and embedded thumbnail losslessly">
+                                <span class="icon is-small"><i class="fas fa-broom"></i></span>
+                                <span>Clean High/Medium Risks</span>
+                            </button>
+                        </form>
+                    </div>
+                    {% endif %}
+                </header>
+                <div class="card-content py-3">
+                    <progress class="progress {{ privacy_audit.color }} is-small mb-3"
+                        value="{{ privacy_audit.score }}" max="100">{{ privacy_audit.score }}%</progress>
+
+                    {% if privacy_audit.findings %}
+                    <div class="columns is-multiline is-variable is-2">
+                        {% for item in privacy_audit.findings %}
+                        <div class="column is-6">
+                            <div class="p-2" style="border-left: 3px solid currentColor; border-radius: 0.25rem; background: rgba(128,128,128,0.06);">
+                                <p class="is-size-7 has-text-weight-semibold">
+                                    <span class="tag {{ item.color }} is-light is-rounded mr-1">
+                                        <i class="fas {{ item.icon }}"></i>
+                                    </span>
+                                    {{ item.title }}
+                                </p>
+                                <p class="is-size-7 has-text-grey mt-1">{{ item.detail }}</p>
+                            </div>
+                        </div>
+                        {% endfor %}
+                    </div>
+                    {% else %}
+                    <p class="is-size-7 has-text-success">
+                        <span class="icon is-small mr-1"><i class="fas fa-check-circle"></i></span>
+                        No EXIF, GPS, XMP, IPTC, or thumbnail metadata detected in this image.
+                    </p>
+                    {% endif %}
+                </div>
+            </div>
+
+            <!-- Detailed XMP / IPTC Inspector Card -->
+            {% if extra_metadata.xmp or extra_metadata.iptc %}
+            <div class="card mb-5 fade-in-up delay-100">
+                <header class="card-header level"
+                    style="box-shadow: none; border-bottom: 1px solid var(--input-border); padding-right: 1rem;">
+                    <p class="card-header-title level-left">
+                        <span class="icon mr-2 has-text-warning"><i class="fas fa-code"></i></span>
+                        Detailed XMP &amp; IPTC Inspector
+                    </p>
+                    <div class="level-right buttons are-small mb-0">
+                        {% if extra_metadata.xmp %}
+                        <form action="{{ url_for('main.delete_selected', filename=filename) }}" method="POST" class="mr-1">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+                            <input type="hidden" name="selected_tags" value="XMP" />
+                            <button type="submit" class="button is-small is-warning is-light">Strip XMP</button>
+                        </form>
+                        {% endif %}
+                        {% if extra_metadata.iptc %}
+                        <form action="{{ url_for('main.delete_selected', filename=filename) }}" method="POST">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+                            <input type="hidden" name="selected_tags" value="IPTC" />
+                            <button type="submit" class="button is-small is-warning is-light">Strip IPTC</button>
+                        </form>
+                        {% endif %}
+                    </div>
+                </header>
+                <div class="card-content py-3">
+                    <div class="columns is-variable is-4">
+                        {% if extra_metadata.xmp %}
+                        <div class="column">
+                            <p class="heading is-size-7 mb-2">
+                                Adobe XMP ({{ "%.1f"|format(extra_metadata.xmp_bytes / 1024) }} KB)
+                            </p>
+                            <div class="table-container" style="max-height: 220px; overflow-y: auto;">
+                                <table class="table is-narrow is-hoverable is-fullwidth is-size-7">
+                                    <tbody>
+                                        {% for k, v in extra_metadata.xmp.items() %}
+                                        <tr>
+                                            <td class="has-text-grey" style="width: 40%;">{{ k }}</td>
+                                            <td style="word-break: break-all;">
+                                                {% if v is iterable and v is not string %}
+                                                {{ v|join(', ')|truncate(120) }}
+                                                {% else %}
+                                                {{ v|string|truncate(120) }}
+                                                {% endif %}
+                                            </td>
+                                        </tr>
+                                        {% endfor %}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                        {% endif %}
+
+                        {% if extra_metadata.iptc %}
+                        <div class="column">
+                            <p class="heading is-size-7 mb-2">
+                                IPTC / Photoshop ({{ "%.1f"|format(extra_metadata.iptc_bytes / 1024) }} KB)
+                            </p>
+                            <div class="table-container" style="max-height: 220px; overflow-y: auto;">
+                                <table class="table is-narrow is-hoverable is-fullwidth is-size-7">
+                                    <tbody>
+                                        {% for k, v in extra_metadata.iptc.items() %}
+                                        <tr>
+                                            <td class="has-text-grey" style="width: 40%;">{{ k }}</td>
+                                            <td style="word-break: break-all;">
+                                                {% if v is iterable and v is not string %}
+                                                {{ v|join(', ')|truncate(120) }}
+                                                {% else %}
+                                                {{ v|string|truncate(120) }}
+                                                {% endif %}
+                                            </td>
+                                        </tr>
+                                        {% endfor %}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+            {% endif %}
 
             <!-- Metadata Visualizer -->
             <div class="card mb-6 fade-in-up delay-100">
@@ -384,11 +605,8 @@
 
                         <hr style="background-color: var(--input-border); height: 1px;">
 
-                        <div id="custom-fields-container" class="mb-4">
-                            <!-- JS injects rows here -->
-                        </div>
+                        <div id="custom-fields-container" class="mb-4"></div>
 
-                        <!-- Datalist for suggestions -->
                         <datalist id="tag-suggestions">
                             <option value="Make">
                             <option value="Model">
@@ -429,6 +647,78 @@
     </div>
 </div>
 
+<!-- Custom Templates Builder Modal (JSON Import / Export) -->
+<div class="modal" id="custom-template-modal">
+    <div class="modal-background close-template-modal"></div>
+    <div class="modal-card" style="max-width: 720px; width: 95%;">
+        <header class="modal-card-head">
+            <p class="modal-card-title is-size-5">Custom Metadata Templates</p>
+            <button type="button" class="delete close-template-modal" aria-label="close"></button>
+        </header>
+        <section class="modal-card-body">
+            <div class="columns is-variable is-4">
+                <div class="column is-7">
+                    <p class="heading is-size-7 mb-2">Create New Template (Tags to Keep)</p>
+                    <div class="field">
+                        <input class="input is-small" type="text" id="new-template-name"
+                            placeholder="Template name (e.g. Instagram Clean)" maxlength="40">
+                    </div>
+
+                    <div style="max-height: 220px; overflow-y: auto; padding-right: 0.5rem;">
+                        {% for group_name, group_tags in tag_groups.items() %}
+                        <div class="mb-2">
+                            <label class="checkbox is-size-7 has-text-weight-semibold">
+                                <input type="checkbox" class="group-toggle" data-group="{{ group_name }}">
+                                {{ group_name }}
+                            </label>
+                            <div class="pl-4 mt-1">
+                                {% for t in group_tags %}
+                                <label class="checkbox is-size-7 mr-2">
+                                    <input type="checkbox" class="tpl-tag-cb" data-group="{{ group_name }}" value="{{ t }}">
+                                    {{ t }}
+                                </label>
+                                {% endfor %}
+                            </div>
+                        </div>
+                        {% endfor %}
+                    </div>
+
+                    <div class="field mt-2">
+                        <input class="input is-small" type="text" id="new-template-extra-tags"
+                            placeholder="Extra tag names (comma-separated, optional)">
+                    </div>
+                    <button type="button" class="button is-primary is-small" id="save-custom-template-btn">
+                        <span class="icon is-small"><i class="fas fa-save"></i></span>
+                        <span>Save Template</span>
+                    </button>
+                    <p id="template-modal-feedback" class="help mt-2"></p>
+                </div>
+
+                <div class="column is-5">
+                    <p class="heading is-size-7 mb-2">Saved Templates (Browser Local)</p>
+                    <div id="saved-templates-list" style="max-height: 240px; overflow-y: auto;"></div>
+                    <hr class="my-3">
+                    <div class="buttons are-small">
+                        <button type="button" class="button is-info is-light" id="export-templates-btn">
+                            <span class="icon is-small"><i class="fas fa-file-export"></i></span>
+                            <span>Export JSON</span>
+                        </button>
+                        <button type="button" class="button is-link is-light" id="import-templates-btn">
+                            <span class="icon is-small"><i class="fas fa-file-import"></i></span>
+                            <span>Import JSON</span>
+                        </button>
+                        <input type="file" id="import-templates-input" accept=".json,application/json" style="display: none;">
+                    </div>
+                </div>
+            </div>
+        </section>
+        <footer class="modal-card-foot">
+            <button type="button" class="button is-small close-template-modal">Close</button>
+        </footer>
+    </div>
+</div>
+
+<!-- Download Modal -->
 <div class="modal" id="download-modal">
     <div class="modal-background close-download-modal"></div>
     <div class="modal-card">
@@ -501,8 +791,6 @@
             if (modal) modal.classList.remove('is-active');
         }
 
-        window.closeModal = closeModal;
-
         if (downloadBtn) {
             downloadBtn.addEventListener('click', (e) => {
                 e.preventDefault();
@@ -522,7 +810,6 @@
             el.addEventListener('click', closeModal);
         });
 
-        // Sync quality selector to all action forms
         if (qualitySelect) {
             const syncQuality = () => {
                 hiddenInputs.forEach(input => {
@@ -533,7 +820,6 @@
             syncQuality();
         }
 
-        // Select All checkbox in Metadata Viewer
         const selectAll = document.getElementById('select-all-tags');
         if (selectAll) {
             selectAll.addEventListener('change', () => {
@@ -543,24 +829,42 @@
             });
         }
 
-        // ---- Map Logic ----
+        // ---- Map Logic + GPS Fuzzing Radius Preview ----
         const lat = {{ lat|tojson }};
         const lon = {{ lon|tojson }};
         const hasLocation = (lat !== null && lon !== null);
         const defaultCenter = [48.8566, 2.3522];
         const initialCenter = hasLocation ? [lat, lon] : defaultCenter;
-        const initialZoom = 13;
+        const initialZoom = 12;
 
-        // View Map
         if (document.getElementById('view-map') && hasLocation) {
             const map = L.map('view-map').setView(initialCenter, initialZoom);
             L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
                 attribution: '&copy; OpenStreetMap contributors'
             }).addTo(map);
             L.marker(initialCenter).addTo(map);
+
+            const fuzzSelect = document.getElementById('fuzz-radius-select');
+            let fuzzCircle = null;
+            const updateFuzzCircle = () => {
+                const km = parseFloat(fuzzSelect ? fuzzSelect.value : '5') || 5;
+                if (fuzzCircle) map.removeLayer(fuzzCircle);
+                fuzzCircle = L.circle(initialCenter, {
+                    radius: km * 1000,
+                    color: '#f59e0b',
+                    fillColor: '#f59e0b',
+                    fillOpacity: 0.15,
+                    weight: 2,
+                    dashArray: '5,5',
+                }).addTo(map);
+                map.fitBounds(fuzzCircle.getBounds(), { padding: [12, 12] });
+            };
+            if (fuzzSelect) {
+                fuzzSelect.addEventListener('change', updateFuzzCircle);
+                updateFuzzCircle();
+            }
         }
 
-        // Edit Map
         if (document.getElementById('edit-map')) {
             const editMap = L.map('edit-map').setView(initialCenter, initialZoom);
             L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -631,7 +935,7 @@
             }
         }
 
-        // ---- Activity-Aware Keepalive (prevents TTL expiry while editing on page) ----
+        // ---- Activity-Aware Keepalive ----
         const csrfInput = document.querySelector('input[name="csrf_token"]');
         const csrfToken = csrfInput ? csrfInput.value : '';
         const currentFilename = {{ filename|tojson }};
