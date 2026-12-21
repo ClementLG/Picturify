@@ -82,6 +82,9 @@ def create_app(config_class=Config):
 
     config_class.init_app(app)
 
+    from app.services.storage_manager import StorageManager
+    StorageManager.start_sweeper(app)
+
     from app.main import main as main_blueprint
     app.register_blueprint(main_blueprint)
 

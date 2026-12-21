@@ -423,6 +423,50 @@ class TestRoutes(unittest.TestCase):
         self.assertEqual(r_extra.status_code, 400)
         self.client.post('/upload/abort', json={'upload_token': token3})
 
+    def test_health_endpoint_and_graceful_503_when_saturated(self):
+        """Health endpoint returns 200 and /upload/init returns 503 if active concurrent uploads saturate capacity."""
+        health = self.client.get('/api/v1/health')
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.get_json(), {'status': 'ok'})
+
+        # Fill capacity with brand-new active files protected by ACTIVE_FILE_GRACE_SECONDS
+        self.app.config['MAX_STORED_FILES'] = 1
+        self.app.config['ACTIVE_FILE_GRACE_SECONDS'] = 60
+        active_file = os.path.join(TestConfig.UPLOAD_FOLDER, 'active_busy.jpg')
+        create_dummy_image(active_file, size=(40, 40))
+
+        busy_resp = self.client.post('/upload/init', json={'file_count': 1})
+        self.assertEqual(busy_resp.status_code, 503)
+        self.assertTrue(os.path.exists(active_file))
+
+    def test_session_keepalive_extends_ttl_for_owner_only(self):
+        """POST /session/keepalive refreshes mtime for the owner and rejects non-owners (IDOR safe)."""
+        import time
+
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'keepalive.jpg')
+        create_dummy_image(src, format='JPEG')
+
+        owner = self.app.test_client()
+        other = self.app.test_client()
+
+        with open(src, 'rb') as f:
+            resp = owner.post('/', data={'image': (f, 'keepalive.jpg')}, content_type='multipart/form-data')
+        fname = resp.location.rsplit('/result/', 1)[1]
+        fpath = os.path.join(TestConfig.UPLOAD_FOLDER, fname)
+
+        # Age the file by 4 minutes
+        old_time = time.time() - 240
+        os.utime(fpath, (old_time, old_time))
+
+        # Non-owner cannot keepalive someone else's file
+        self.assertEqual(other.post('/session/keepalive', json={'filename': fname}).status_code, 404)
+        self.assertAlmostEqual(os.stat(fpath).st_mtime, old_time, delta=2)
+
+        # Owner keepalive refreshes mtime to now
+        ka = owner.post('/session/keepalive', json={'filename': fname})
+        self.assertEqual(ka.status_code, 200)
+        self.assertGreater(os.stat(fpath).st_mtime, old_time + 200)
+
 
 if __name__ == '__main__':
     unittest.main()

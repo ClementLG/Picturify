@@ -24,6 +24,7 @@ from app.services.exif_manager import ExifManager, build_save_kwargs
 from app.services.image_handler import ImageHandler
 from app.services.metadata_templates import MetadataTemplates
 from app.services.rate_limiter import rate_limit, rate_limiter
+from app.services.storage_manager import StorageManager
 from app.services.watermark_manager import WatermarkManager
 
 
@@ -43,11 +44,22 @@ def _parse_quality(raw_value):
 
 
 def _register_owned_files(filenames):
-    """Records uploaded filenames in the caller's signed session to prevent IDOR."""
-    owned = list(session.get('owned_files', []))
+    """
+    Records uploaded filenames in the caller's signed session, prunes expired entries,
+    and enforces this session's fair-share storage quota without affecting other users.
+    """
+    owned = [f for f in session.get('owned_files', []) if ImageHandler.file_exists(f)]
     for fname in filenames:
         if fname and fname not in owned:
             owned.append(fname)
+
+    # Evict only this session's oldest unprotected files if it exceeds SESSION_MAX_MB
+    protected = set(filenames) | set(session.get('batch_files', []))
+    evicted = StorageManager.enforce_session_quota(owned, protected_filenames=protected)
+    if evicted:
+        evicted_set = set(evicted)
+        owned = [f for f in owned if f not in evicted_set]
+
     session['owned_files'] = owned[-_MAX_SESSION_OWNED_FILES:]
     session.permanent = True
 
@@ -142,6 +154,10 @@ def index():
             flash(f'Cannot add files. Total batch size would exceed {max_batch}.', 'warning')
             return redirect(url_for('main.batch_result') if current_batch else request.url)
 
+        if not StorageManager.ensure_capacity(incoming_files=len(files)):
+            flash('Server storage is temporarily busy with active uploads. Please retry in a moment.', 'warning')
+            return redirect(request.url)
+
         saved_filenames = []
         skipped_count = 0
         for file in files:
@@ -215,6 +231,11 @@ def upload_init():
     current_batch = _get_valid_batch_files()
     if len(current_batch) + file_count > max_batch:
         return jsonify({'error': f'Cannot add files. Total batch size would exceed {max_batch}.'}), 400
+
+    if not StorageManager.ensure_capacity(incoming_files=file_count):
+        return jsonify({
+            'error': 'Server storage is temporarily busy with active uploads. Please retry in a moment.'
+        }), 503
 
     # Clean up any abandoned previous chunk upload in this session
     prev = session.get('active_upload')
@@ -397,6 +418,35 @@ def about():
     return render_template('about.html')
 
 
+@main.route('/session/keepalive', methods=['POST'])
+@rate_limit('action', 'RATE_LIMIT_ACTION_PER_MIN', default_limit=60)
+def session_keepalive():
+    """
+    Refreshes sliding idle TTL for files owned by the active session while the user
+    is actively editing in the browser (without requiring a form submit).
+    """
+    payload = request.get_json(silent=True) or {}
+    touched = 0
+
+    filename = payload.get('filename')
+    if isinstance(filename, str) and filename:
+        file_path = _get_owned_file_path(filename)
+        if file_path:
+            StorageManager.touch(file_path)
+            touched += 1
+
+    if payload.get('batch'):
+        for fname in _get_valid_batch_files():
+            fpath = ImageHandler.get_path(fname)
+            if fpath and os.path.isfile(fpath):
+                StorageManager.touch(fpath)
+                touched += 1
+
+    if touched == 0:
+        return jsonify({'status': 'expired'}), 404
+    return jsonify({'status': 'ok', 'touched': touched})
+
+
 @main.route('/preview/<filename>')
 def preview(filename):
     """Serves a private preview ONLY to the session that owns the uploaded file."""
@@ -413,6 +463,9 @@ def result(filename):
     if not file_path:
         flash('File not found or expired.', 'warning')
         return redirect(url_for('main.index'))
+
+    # Refresh sliding idle TTL while the owner is actively inspecting/editing
+    StorageManager.touch(file_path)
 
     exif_data = ExifManager.get_exif_data(file_path)
     lat, lon = ExifManager.get_lat_lon(exif_data)
@@ -443,6 +496,8 @@ def download(filename):
     file_path = _get_owned_file_path(filename)
     if not file_path:
         return 'File not found', 404
+
+    StorageManager.touch(file_path)
 
     quality = _parse_quality(request.args.get('quality', 100))
     download_name = ImageHandler.get_display_name(filename, keep_stage_prefix=True)
@@ -648,6 +703,7 @@ def batch_result():
     batch_items = []
     for fname in filenames:
         fpath = ImageHandler.get_path(fname)
+        StorageManager.touch(fpath)
         info = ImageHandler.get_image_info(fpath)
         stage_label, stage_class = ImageHandler.get_stage_badge(fname)
         batch_items.append({

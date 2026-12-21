@@ -203,6 +203,27 @@
             batchQuality.addEventListener('change', sync);
             sync();
         }
+
+        // Activity-aware keepalive while user is interacting with their batch
+        const csrfInput = document.querySelector('input[name="csrf_token"]');
+        const csrfToken = csrfInput ? csrfInput.value : '';
+        let lastActivity = Date.now();
+        const markActive = () => { lastActivity = Date.now(); };
+        ['pointerdown', 'keydown', 'scroll'].forEach(evt => {
+            window.addEventListener(evt, markActive, { passive: true });
+        });
+        setInterval(() => {
+            if (document.visibilityState !== 'visible') return;
+            if (Date.now() - lastActivity > 180000) return;
+            fetch('/session/keepalive', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': csrfToken,
+                },
+                body: JSON.stringify({ batch: true }),
+            }).catch(() => {});
+        }, 120000);
     });
 </script>
 {% endblock %}

@@ -1,9 +1,6 @@
 import logging
 import os
-import random
 import re
-import threading
-import time
 import uuid
 
 from flask import current_app
@@ -13,6 +10,7 @@ from werkzeug.utils import secure_filename
 
 from app.services.exif_manager import STAGE_PREFIXES, build_save_kwargs
 from app.services.lossless_io import atomic_save_pil
+from app.services.storage_manager import StorageManager
 
 
 logger = logging.getLogger(__name__)
@@ -21,8 +19,6 @@ logger = logging.getLogger(__name__)
 pillow_heif.register_heif_opener()
 
 _UUID_PREFIX_RE = re.compile(r'^[0-9a-f]{32}_')
-_CLEANUP_LOCK = threading.Lock()
-_LAST_CLEANUP_TS = 0.0
 
 FORMAT_TO_MIME = {
     'JPEG': 'image/jpeg',
@@ -293,108 +289,27 @@ class ImageHandler:
         return info
 
     @staticmethod
-    def enforce_storage_limit():
-        """Evicts oldest stored files when either file count or total disk bytes exceed limits."""
-        upload_folder = current_app.config['UPLOAD_FOLDER']
-        max_files = current_app.config.get('MAX_STORED_FILES', 100)
-        max_bytes = current_app.config.get('MAX_STORAGE_BYTES', 500 * 1024 * 1024)
-
-        if not os.path.exists(upload_folder):
-            return
-
-        files = []
-        total_bytes = 0
-        try:
-            with os.scandir(upload_folder) as entries:
-                for entry in entries:
-                    if entry.is_file() and not entry.name.startswith('.tmp_'):
-                        try:
-                            st = entry.stat()
-                            files.append((st.st_mtime, st.st_size, entry.path))
-                            total_bytes += st.st_size
-                        except OSError:
-                            pass
-        except OSError as e:
-            logger.error(f"Error listing upload folder: {e}")
-            return
-
-        if len(files) < max_files and total_bytes < max_bytes:
-            return
-
-        files.sort(key=lambda item: item[0])
-        remaining_count = len(files)
-
-        for _, fsize, file_path in files:
-            if remaining_count < max_files and total_bytes < max_bytes:
-                break
-            try:
-                os.remove(file_path)
-                remaining_count -= 1
-                total_bytes -= fsize
-            except FileNotFoundError:
-                remaining_count -= 1
-                total_bytes -= fsize
-            except OSError as e:
-                logger.error(f"Error removing old file {file_path}: {e}")
+    def enforce_storage_limit(incoming_bytes=0):
+        """Runs smart pressure-based cleanup via StorageManager when near global storage caps."""
+        return StorageManager.ensure_capacity(incoming_bytes=incoming_bytes, incoming_files=1)
 
     @staticmethod
     def maybe_cleanup():
         """
-        Triggers a non-blocking background cleanup based on probability and a
-        minimum interval throttle, so web requests are never stalled by disk scans.
+        Lightweight hook kept for request paths: periodic background sweeping handles
+        idle expiration deterministically, so this only sweeps if global storage is under pressure.
         """
-        global _LAST_CLEANUP_TS
-
-        prob = current_app.config.get('CLEANUP_PROBABILITY', 0.25)
-        if random.random() >= prob:
-            return
-
-        min_interval = current_app.config.get('CLEANUP_MIN_INTERVAL_SECONDS', 30)
-        now = time.monotonic()
-
-        with _CLEANUP_LOCK:
-            if now - _LAST_CLEANUP_TS < min_interval:
-                return
-            _LAST_CLEANUP_TS = now
-
         upload_folder = current_app.config['UPLOAD_FOLDER']
-        max_age = current_app.config.get('MAX_FILE_AGE_SECONDS', 600)
+        max_files = current_app.config.get('MAX_STORED_FILES', 100)
+        max_bytes = current_app.config.get('MAX_STORAGE_BYTES', 500 * 1024 * 1024)
+        count, total_bytes = StorageManager.get_usage(upload_folder)
+        if count >= max_files or total_bytes >= max_bytes:
+            StorageManager.sweep(upload_folder=upload_folder)
 
-        thread = threading.Thread(
-            target=ImageHandler._cleanup_directory,
-            args=(upload_folder, max_age),
-            daemon=True,
+    @staticmethod
+    def cleanup_old_files(max_age_seconds=None, upload_folder=None):
+        """Synchronously removes expired temp and user files from UPLOAD_FOLDER."""
+        return StorageManager.sweep(
+            upload_folder=upload_folder,
+            file_ttl=max_age_seconds,
         )
-        thread.start()
-
-    @staticmethod
-    def cleanup_old_files(max_age_seconds=3600, upload_folder=None):
-        """Synchronously removes expired files from UPLOAD_FOLDER."""
-        folder = upload_folder or current_app.config['UPLOAD_FOLDER']
-        ImageHandler._cleanup_directory(folder, max_age_seconds)
-
-    @staticmethod
-    def _cleanup_directory(upload_folder, max_age_seconds):
-        if not upload_folder or not os.path.exists(upload_folder):
-            return
-
-        now = time.time()
-        try:
-            with os.scandir(upload_folder) as entries:
-                file_entries = [e for e in entries if e.is_file()]
-
-            if len(file_entries) > 100:
-                file_entries = random.sample(file_entries, 100)
-
-            for entry in file_entries:
-                try:
-                    age = now - entry.stat().st_mtime
-                    # Leave active temp files alone unless orphaned (> 5 minutes old)
-                    if entry.name.startswith('.tmp_') and age < 300:
-                        continue
-                    if age > max_age_seconds:
-                        os.remove(entry.path)
-                except OSError:
-                    pass
-        except Exception as e:
-            logger.error(f"Error during cleanup: {e}")

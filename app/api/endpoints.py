@@ -9,6 +9,11 @@ from app.services.image_handler import ImageHandler
 from app.services.rate_limiter import rate_limit
 
 
+@api.route('/health', methods=['GET'])
+def health():
+    return jsonify({'status': 'ok'}), 200
+
+
 @api.route('/analyze', methods=['POST'])
 @rate_limit('api', 'RATE_LIMIT_API_PER_MIN', default_limit=30)
 def analyze():

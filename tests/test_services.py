@@ -11,6 +11,7 @@ from app import create_app
 from app.services.exif_manager import ExifManager
 from app.services.image_handler import ImageHandler
 from app.services.metadata_templates import MetadataTemplates
+from app.services.storage_manager import StorageManager
 from app.services.watermark_manager import WatermarkManager
 from tests.test_routes import TestConfig
 from tests.utils import create_dummy_image, get_exif_data, get_srgb_icc_profile
@@ -260,14 +261,85 @@ class TestServices(unittest.TestCase):
         self.assertIsNone(ImageHandler.get_path(''))
         self.assertIsNone(ImageHandler.get_path('../../../etc/passwd'))
 
-        # Storage limit enforcement (must not fail on double remove)
+        # Storage limit enforcement with active-grace disabled evicts oldest files cleanly
         self.app.config['MAX_STORED_FILES'] = 2
+        self.app.config['ACTIVE_FILE_GRACE_SECONDS'] = 0
         for i in range(4):
             p = os.path.join(TestConfig.UPLOAD_FOLDER, f'file_{i}.jpg')
             create_dummy_image(p, size=(20, 20))
         ImageHandler.enforce_storage_limit()
         remaining = [f for f in os.listdir(TestConfig.UPLOAD_FOLDER) if os.path.isfile(os.path.join(TestConfig.UPLOAD_FOLDER, f))]
         self.assertLessEqual(len(remaining), 2)
+
+    def test_smart_storage_manager_three_pass_and_concurrent_protection(self):
+        """3-pass sweep removes expired temp/idle files, protects recently-active concurrent files, and enforces per-session fairness."""
+        import time
+
+        now = time.time()
+        # 1. Abandoned temp chunk (older than 120s) -> must be removed in Pass 1
+        old_part = os.path.join(TestConfig.UPLOAD_FOLDER, '.tmp_chunk_abc_123.part')
+        open(old_part, 'wb').write(b'partial')
+        os.utime(old_part, (now - 180, now - 180))
+
+        # 2. Fresh active temp chunk (10s old) -> must NOT be removed
+        fresh_part = os.path.join(TestConfig.UPLOAD_FOLDER, '.tmp_chunk_def_456.part')
+        open(fresh_part, 'wb').write(b'uploading')
+        os.utime(fresh_part, (now - 10, now - 10))
+
+        # 3. Idle user photo (older than 300s) -> must be removed in Pass 2
+        expired_photo = os.path.join(TestConfig.UPLOAD_FOLDER, 'expired.jpg')
+        create_dummy_image(expired_photo, size=(40, 40))
+        os.utime(expired_photo, (now - 400, now - 400))
+
+        # 4. Evictable non-expired photo (90s old, beyond 30s grace) -> evicted under LRU pressure
+        old_idle = os.path.join(TestConfig.UPLOAD_FOLDER, 'old_idle.jpg')
+        create_dummy_image(old_idle, size=(40, 40))
+        os.utime(old_idle, (now - 90, now - 90))
+
+        # 5. Active concurrent user photo (5s old, within 30s grace) -> PROTECTED even under pressure!
+        active_photo = os.path.join(TestConfig.UPLOAD_FOLDER, 'active_user.jpg')
+        create_dummy_image(active_photo, size=(40, 40))
+        os.utime(active_photo, (now - 5, now - 5))
+
+        summary = StorageManager.sweep(
+            upload_folder=TestConfig.UPLOAD_FOLDER,
+            file_ttl=300,
+            temp_ttl=120,
+            max_files=1,
+            max_bytes=500 * 1024 * 1024,
+            active_grace=30,
+            target_ratio=1.0,
+        )
+        self.assertEqual(summary['removed_temp'], 1)
+        self.assertEqual(summary['removed_expired'], 1)
+        self.assertEqual(summary['removed_lru'], 1)
+        self.assertFalse(os.path.exists(old_part))
+        self.assertTrue(os.path.exists(fresh_part))
+        self.assertFalse(os.path.exists(expired_photo))
+        self.assertFalse(os.path.exists(old_idle))
+        self.assertTrue(os.path.exists(active_photo))
+
+        # 6. Fair-share per-session quota evicts ONLY that session's oldest file, never User B's file
+        u1_old = os.path.join(TestConfig.UPLOAD_FOLDER, 'u1_old.jpg')
+        u1_new = os.path.join(TestConfig.UPLOAD_FOLDER, 'u1_new.jpg')
+        u2_file = os.path.join(TestConfig.UPLOAD_FOLDER, 'u2_file.jpg')
+        create_dummy_image(u1_old, size=(120, 120))
+        create_dummy_image(u1_new, size=(120, 120))
+        create_dummy_image(u2_file, size=(120, 120))
+        os.utime(u1_old, (now - 60, now - 60))
+
+        # Set User 1's session budget just above 1 file's size
+        one_size = os.path.getsize(u1_new)
+        evicted = StorageManager.enforce_session_quota(
+            owned_filenames=['u1_old.jpg', 'u1_new.jpg'],
+            upload_folder=TestConfig.UPLOAD_FOLDER,
+            max_session_bytes=one_size + 100,
+            protected_filenames=['u1_new.jpg'],
+        )
+        self.assertEqual(evicted, ['u1_old.jpg'])
+        self.assertFalse(os.path.exists(u1_old))
+        self.assertTrue(os.path.exists(u1_new))
+        self.assertTrue(os.path.exists(u2_file))  # User B's file is completely untouched!
 
     def test_gps_equator_and_southern_western_hemisphere(self):
         """GPS parsing must handle 0.0 coordinates and S/W hemispheres accurately."""
