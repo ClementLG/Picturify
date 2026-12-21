@@ -476,12 +476,15 @@ def delete_batch_file(filename):
     current_batch = session.get('batch_files', [])
     if filename in current_batch:
         current_batch.remove(filename)
-        session['batch_files'] = current_batch
         ImageHandler.delete_file(filename)
         flash(f'Removed {ImageHandler.get_display_name(filename)}.', 'info')
-    else:
-        flash('File not in batch.', 'warning')
+        if current_batch:
+            session['batch_files'] = current_batch
+            return redirect(url_for('main.batch_result'))
+        session.pop('batch_files', None)
+        return redirect(url_for('main.index'))
 
+    flash('File not in batch.', 'warning')
     return redirect(url_for('main.batch_result'))
 
 

@@ -234,7 +234,7 @@ class ImageHandler:
             stat = os.stat(file_path)
             info['size_bytes'] = stat.st_size
             info['size_human'] = ImageHandler.format_file_size(stat.st_size)
-            info['mtime'] = int(stat.st_mtime)
+            info['mtime'] = stat.st_mtime_ns
             with Image.open(file_path) as img:
                 info['width'], info['height'] = img.size
                 fmt = (img.format or 'Unknown').upper()

@@ -385,6 +385,62 @@ class TestServices(unittest.TestCase):
         self.assertIsNotNone(wm_exif)
         self.assertFalse(wm_exif.get('thumbnail'))
 
+    def test_tiff_full_metadata_lifecycle_and_xmp_only_jpeg(self):
+        """TIFF edit/delete/template/purify must work cleanly without leaking old tags, and XMP-only JPEGs must be detected."""
+        from app.services.lossless_io import XMP_HEADER, _parse_jpeg_segments, _serialize_jpeg_segments, atomic_write_bytes
+
+        # 1. TIFF full lifecycle
+        tiff_path = os.path.join(TestConfig.UPLOAD_FOLDER, 'sample.tiff')
+        exif_dict = {'0th': {piexif.ImageIFD.Make: b'Hasselblad', piexif.ImageIFD.Software: b'Phocus'}}
+        create_dummy_image(tiff_path, format='TIFF', size=(64, 48), exif_data=exif_dict, icc_profile=self.icc)
+
+        with Image.open(tiff_path) as orig:
+            orig_pixels = list(orig.getdata())
+
+        d1 = ExifManager.get_exif_data(tiff_path)
+        self.assertEqual(d1.get('Make'), 'Hasselblad')
+        self.assertEqual(d1.get('Software'), 'Phocus')
+        self.assertNotIn('StripOffsets', d1)
+
+        t_mod = ExifManager.modify_exif(tiff_path, {'Artist': 'Pro'})
+        self.assertEqual(ExifManager.get_exif_data(t_mod).get('Artist'), 'Pro')
+
+        t_del = ExifManager.delete_tags(t_mod, ['Software'])
+        d_del = ExifManager.get_exif_data(t_del)
+        self.assertNotIn('Software', d_del)
+        self.assertEqual(d_del.get('Artist'), 'Pro')
+        self.assertEqual(d_del.get('Make'), 'Hasselblad')
+
+        t_opt = ExifManager.keep_only_tags(t_del, ['Artist'])
+        d_opt = ExifManager.get_exif_data(t_opt)
+        self.assertEqual(d_opt.get('Artist'), 'Pro')
+        self.assertNotIn('Make', d_opt)
+
+        t_pur = ExifManager.remove_exif(t_opt)
+        self.assertEqual(ExifManager.get_exif_data(t_pur), {})
+        with Image.open(t_pur) as purified:
+            self.assertEqual(list(purified.getdata()), orig_pixels)
+            self.assertEqual(purified.info.get('icc_profile'), self.icc)
+
+        # 2. XMP-only JPEG (zero EXIF) must still surface XMP and allow Smart Clean / Delete Selected
+        xmp_only = os.path.join(TestConfig.UPLOAD_FOLDER, 'xmp_only.jpg')
+        create_dummy_image(xmp_only, format='JPEG', exif_data=None)
+        xmp_payload = XMP_HEADER + (
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            '<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="Adobe Lightroom"/>'
+            '</rdf:RDF></x:xmpmeta>'
+        ).encode('utf-8')
+        segs, tail = _parse_jpeg_segments(open(xmp_only, 'rb').read())
+        segs.append((0xE1, xmp_payload))
+        atomic_write_bytes(xmp_only, _serialize_jpeg_segments(segs, tail))
+
+        detected = ExifManager.get_exif_data(xmp_only)
+        self.assertIn('XMP', detected)
+        self.assertIn('Lightroom', detected['XMP'])
+
+        opt_xmp = ExifManager.keep_only_tags(xmp_only, MetadataTemplates.get_template('privacy'))
+        self.assertEqual(ExifManager.get_exif_data(opt_xmp), {})
+
 
 if __name__ == '__main__':
     unittest.main()

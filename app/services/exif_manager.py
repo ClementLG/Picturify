@@ -2,7 +2,6 @@ from fractions import Fraction
 import logging
 import math
 import os
-import shutil
 
 from flask import current_app, has_app_context
 from PIL import ExifTags, Image, ImageOps
@@ -24,6 +23,12 @@ from app.services.lossless_io import (
 logger = logging.getLogger(__name__)
 
 STAGE_PREFIXES = ('purified_', 'formatted_', 'optimized_', 'watermarked_')
+
+# Internal TIFF container geometry/layout/color-profile tags that are not user EXIF metadata
+_TIFF_STRUCTURAL_TAG_IDS = frozenset({
+    254, 255, 256, 257, 258, 259, 262, 266, 273, 277, 278, 279,
+    280, 281, 284, 317, 322, 323, 324, 325, 338, 339, 340, 341, 34675,
+})
 
 # Build a unified lookup table mapping tag names (from both piexif and Pillow) -> (ifd_group, tag_id)
 _TAG_LOOKUP = {}
@@ -264,40 +269,42 @@ class ExifManager:
         JSON-serializable dictionary.
         """
         exif_data = {}
+        fmt = ''
         try:
             with Image.open(image_path) as image:
+                fmt = (image.format or '').upper()
                 exif = image.getexif()
-                if not exif:
-                    return exif_data
+                if exif:
+                    # 0th IFD (Image) tags
+                    for tag_id, value in exif.items():
+                        if fmt == 'TIFF' and tag_id in _TIFF_STRUCTURAL_TAG_IDS:
+                            continue
+                        tag_name = TAGS.get(tag_id, str(tag_id))
+                        if tag_name in ('ExifOffset', 'GPSInfo', 'InteropOffset'):
+                            continue
+                        exif_data[tag_name] = _serialize_exif_value(value, tag_name)
 
-                # 0th IFD (Image) tags
-                for tag_id, value in exif.items():
-                    tag_name = TAGS.get(tag_id, str(tag_id))
-                    if tag_name in ('ExifOffset', 'GPSInfo', 'InteropOffset'):
-                        continue
-                    exif_data[tag_name] = _serialize_exif_value(value, tag_name)
+                    # Exif sub-IFD (camera settings, dates, lens, etc.)
+                    try:
+                        exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+                        if exif_ifd:
+                            for tag_id, value in exif_ifd.items():
+                                tag_name = TAGS.get(tag_id, str(tag_id))
+                                exif_data[tag_name] = _serialize_exif_value(value, tag_name)
+                    except Exception as e:
+                        logger.debug(f"Could not read Exif sub-IFD: {e}")
 
-                # Exif sub-IFD (camera settings, dates, lens, etc.)
-                try:
-                    exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
-                    if exif_ifd:
-                        for tag_id, value in exif_ifd.items():
-                            tag_name = TAGS.get(tag_id, str(tag_id))
-                            exif_data[tag_name] = _serialize_exif_value(value, tag_name)
-                except Exception as e:
-                    logger.debug(f"Could not read Exif sub-IFD: {e}")
-
-                # GPS sub-IFD
-                try:
-                    gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
-                    if gps_ifd:
-                        gps_data = {}
-                        for tag_id, value in gps_ifd.items():
-                            sub_name = GPSTAGS.get(tag_id, str(tag_id))
-                            gps_data[sub_name] = _serialize_exif_value(value, sub_name)
-                        exif_data['GPSInfo'] = gps_data
-                except Exception as e:
-                    logger.debug(f"Could not read GPS sub-IFD: {e}")
+                    # GPS sub-IFD
+                    try:
+                        gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
+                        if gps_ifd:
+                            gps_data = {}
+                            for tag_id, value in gps_ifd.items():
+                                sub_name = GPSTAGS.get(tag_id, str(tag_id))
+                                gps_data[sub_name] = _serialize_exif_value(value, sub_name)
+                            exif_data['GPSInfo'] = gps_data
+                    except Exception as e:
+                        logger.debug(f"Could not read GPS sub-IFD: {e}")
 
                 # Check for embedded EXIF thumbnail (1st IFD)
                 raw_exif = image.info.get('exif')
@@ -309,13 +316,11 @@ class ExifManager:
                             exif_data['Thumbnail'] = f"Embedded EXIF thumbnail ({len(thumb) / 1024.0:.1f} KB)"
                     except Exception:
                         pass
-
-                fmt = (image.format or '').upper()
         except Exception as e:
             logger.error(f"Error extracting EXIF from {image_path}: {e}")
             return exif_data
 
-        # Surface non-EXIF JPEG metadata (XMP / IPTC) so hidden Lightroom/Photoshop tags are visible
+        # Surface non-EXIF JPEG metadata (XMP / IPTC) even when EXIF itself is empty
         if fmt == 'JPEG':
             for key, summary in inspect_jpeg_extra_metadata(image_path).items():
                 exif_data[key] = summary
@@ -394,10 +399,27 @@ class ExifManager:
                 if compression and 'compression' not in img.info:
                     img.info['compression'] = compression
 
+            # For TIFF, construct a clean pixel copy so Pillow doesn't carry over old img.tag_v2 metadata
+            if fmt == 'TIFF':
+                clean_tiff = Image.frombytes(img.mode, img.size, img.tobytes())
+                if icc_profile:
+                    clean_tiff.info['icc_profile'] = icc_profile
+                if compression:
+                    clean_tiff.info['compression'] = compression
+                img = clean_tiff
+
             img_to_save, save_kwargs = build_save_kwargs(
                 img, fmt, quality=quality, subsampling=subsampling, exif_bytes=exif_bytes
             )
-            atomic_save_pil(img_to_save, dest_path, **save_kwargs)
+            try:
+                atomic_save_pil(img_to_save, dest_path, **save_kwargs)
+            except RuntimeError:
+                # Fallback for libtiff refusing sub-IFD pointers with certain compression codecs
+                if fmt == 'TIFF' and 'compression' in save_kwargs:
+                    save_kwargs.pop('compression', None)
+                    atomic_save_pil(img_to_save, dest_path, **save_kwargs)
+                else:
+                    raise
 
         return dest_path
 
@@ -510,10 +532,22 @@ class ExifManager:
     @staticmethod
     def _load_piexif_from_image(source_path):
         with Image.open(source_path) as image:
+            fmt = (image.format or '').upper()
             raw_exif = image.info.get('exif')
+            if not raw_exif and fmt == 'TIFF':
+                try:
+                    ex = image.getexif()
+                    if ex:
+                        raw_exif = ex.tobytes()
+                except Exception:
+                    raw_exif = None
         if raw_exif:
             try:
-                return piexif.load(raw_exif)
+                parsed = piexif.load(raw_exif)
+                if fmt == 'TIFF':
+                    for tid in _TIFF_STRUCTURAL_TAG_IDS:
+                        parsed.get('0th', {}).pop(tid, None)
+                return parsed
             except Exception as e:
                 logger.warning(f"Could not parse existing EXIF via piexif ({e}); starting fresh.")
         return {'0th': {}, 'Exif': {}, 'GPS': {}, '1st': {}, 'thumbnail': None}
@@ -553,6 +587,7 @@ class ExifManager:
                             logger.warning(f"Latitude out of range: {lat}")
                             continue
                         ref = 'N' if lat >= 0 else 'S'
+                        exif_dict['GPS'].setdefault(piexif.GPSIFD.GPSVersionID, (2, 3, 0, 0))
                         exif_dict['GPS'][piexif.GPSIFD.GPSLatitude] = ExifManager._convert_to_dms(lat)
                         exif_dict['GPS'][piexif.GPSIFD.GPSLatitudeRef] = ref.encode('ascii')
                     except ValueError as e:
@@ -566,6 +601,7 @@ class ExifManager:
                             logger.warning(f"Longitude out of range: {lon}")
                             continue
                         ref = 'E' if lon >= 0 else 'W'
+                        exif_dict['GPS'].setdefault(piexif.GPSIFD.GPSVersionID, (2, 3, 0, 0))
                         exif_dict['GPS'][piexif.GPSIFD.GPSLongitude] = ExifManager._convert_to_dms(lon)
                         exif_dict['GPS'][piexif.GPSIFD.GPSLongitudeRef] = ref.encode('ascii')
                     except ValueError as e:
@@ -690,15 +726,10 @@ class ExifManager:
         kept_set = set(kept_tags)
 
         try:
-            with Image.open(source_path) as image:
-                has_exif = 'exif' in image.info
+            exif_dict = ExifManager._load_piexif_from_image(source_path)
 
-            if not has_exif:
-                # Preserve the file even if it has no EXIF (do not return a non-existent path!)
-                if quality >= 100:
-                    if os.path.abspath(source_path) != os.path.abspath(dest_path):
-                        shutil.copy2(source_path, dest_path)
-                    return dest_path
+            if _is_exif_dict_empty(exif_dict):
+                # Still strip any non-EXIF metadata (XMP, IPTC, COM, PNG text) cleanly
                 return ExifManager._save_with_optional_exif(
                     source_path=source_path,
                     dest_path=dest_path,
@@ -707,8 +738,6 @@ class ExifManager:
                     subsampling=subsampling,
                     strip_extra=True,
                 )
-
-            exif_dict = ExifManager._load_piexif_from_image(source_path)
 
             def should_keep(group_name, tag_id):
                 if group_name == '0th':

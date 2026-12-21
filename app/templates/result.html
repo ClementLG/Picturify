@@ -13,7 +13,7 @@
     <!-- Header with Back Button -->
     <div class="level mb-5">
         <div class="level-left">
-            {% if session.get('batch_files') and session.get('batch_files')|length > 1 %}
+            {% if session.get('batch_files') and filename in session.get('batch_files') %}
             <a href="{{ url_for('main.batch_result') }}" class="button is-white has-text-grey">
                 <span class="icon"><i class="fas fa-th"></i></span>
                 <span>Back to Batch</span>
