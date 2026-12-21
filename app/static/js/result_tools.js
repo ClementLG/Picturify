@@ -192,8 +192,10 @@
             modal.querySelectorAll('.group-toggle').forEach(groupCb => {
                 groupCb.addEventListener('change', () => {
                     const groupName = groupCb.dataset.group;
-                    modal.querySelectorAll(`.tpl-tag-cb[data-group="${groupName}"]`).forEach(cb => {
-                        cb.checked = groupCb.checked;
+                    modal.querySelectorAll('.tpl-tag-cb').forEach(cb => {
+                        if (cb.dataset.group === groupName) {
+                            cb.checked = groupCb.checked;
+                        }
                     });
                 });
             });

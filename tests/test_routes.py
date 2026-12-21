@@ -256,6 +256,8 @@ class TestRoutes(unittest.TestCase):
         self.assertNotIn('unsafe-inline', script_part)
         self.assertEqual(resp.headers.get('X-Frame-Options'), 'DENY')
         self.assertEqual(resp.headers.get('X-Content-Type-Options'), 'nosniff')
+        self.assertEqual(resp.headers.get('Cross-Origin-Opener-Policy'), 'same-origin')
+        self.assertEqual(resp.headers.get('Cross-Origin-Resource-Policy'), 'same-origin')
         self.assertIn('camera=()', resp.headers.get('Permissions-Policy', ''))
 
         # Spoofed SVG/HTML disguised as .jpg must be rejected
@@ -421,6 +423,22 @@ class TestRoutes(unittest.TestCase):
             content_type='multipart/form-data',
         )
         self.assertEqual(r_extra.status_code, 400)
+
+        # 5. Sparse-file seek attack (jumping directly to chunk_index=50 without chunk 0) must be rejected
+        r_sparse = self.client.post(
+            '/upload/chunk',
+            data={
+                'upload_token': token3,
+                'file_id': 'c' * 32,
+                'filename': 'first.jpg',
+                'chunk_index': '50',
+                'total_chunks': '51',
+                'chunk_size': str(2 * 1024 * 1024),
+                'chunk': (io.BytesIO(b'x'), 'chunk.bin'),
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r_sparse.status_code, 400)
         self.client.post('/upload/abort', json={'upload_token': token3})
 
     def test_health_endpoint_and_graceful_503_when_saturated(self):

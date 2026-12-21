@@ -252,6 +252,7 @@ def upload_init():
         'file_ids': [],
         'expected': file_count,
         'skipped': 0,
+        'bytes_received': 0,
     }
     session.permanent = True
 
@@ -324,13 +325,24 @@ def upload_chunk():
         return jsonify({'error': 'Chunk exceeds maximum allowed chunk size.'}), 413
 
     max_total = current_app.config.get('MAX_CONTENT_LENGTH', 150 * 1024 * 1024)
+    max_session_total = max(
+        max_total, current_app.config.get('MAX_SESSION_STORAGE_BYTES', 150 * 1024 * 1024)
+    )
     offset = chunk_index * chunk_size
     end_pos = offset + len(chunk_data)
     if end_pos > max_total:
         return jsonify({'error': 'File exceeds maximum allowed size.'}), 413
 
+    if (active.get('bytes_received', 0) + len(chunk_data)) > (max_session_total * 2):
+        return jsonify({'error': 'Session upload quota exceeded.'}), 413
+
     upload_folder = current_app.config['UPLOAD_FOLDER']
     part_path = os.path.join(upload_folder, f".tmp_chunk_{upload_token}_{file_id}.part")
+
+    # Prevent sparse-file seek attacks (chunks must be sequential or idempotent retries)
+    if chunk_index > 0:
+        if not os.path.isfile(part_path) or offset > os.path.getsize(part_path):
+            return jsonify({'error': 'Out-of-order upload chunk.'}), 400
 
     if chunk_index == 0:
         ImageHandler.enforce_storage_limit()
@@ -346,6 +358,9 @@ def upload_chunk():
     except OSError as e:
         current_app.logger.error(f"Chunk write error in {upload_folder}: {e}")
         return jsonify({'error': 'Failed to store upload chunk.'}), 500
+
+    active['bytes_received'] = active.get('bytes_received', 0) + len(chunk_data)
+    session['active_upload'] = active
 
     if chunk_index < total_chunks - 1:
         return jsonify({'status': 'chunk_ok', 'chunk_index': chunk_index})
@@ -621,12 +636,15 @@ def apply_template(filename):
     raw_custom_tags = request.form.get('custom_tags')
     label = template_name.capitalize()
 
-    if template_name == '__custom__' or raw_custom_tags:
+    if template_name.startswith('__custom__') or raw_custom_tags:
         try:
             parsed = json.loads(raw_custom_tags or '[]')
         except (TypeError, ValueError):
             parsed = []
         kept_tags = MetadataTemplates.sanitize_custom_tags(parsed)
+        if not kept_tags:
+            flash('Custom template has no valid tags to keep.', 'warning')
+            return redirect(url_for('main.result', filename=filename))
         custom_label = (request.form.get('custom_template_name') or 'Custom').strip()[:40]
         label = custom_label or 'Custom'
     else:

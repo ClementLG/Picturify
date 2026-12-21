@@ -578,8 +578,12 @@ def _parse_xmp_xml_details(xml_text):
     crs_ns = 'http://ns.adobe.com/camera-raw-settings/1.0/'
     crs_count = 0
     history_count = 0
+    node_count = 0
 
     for elem in root.iter():
+        node_count += 1
+        if node_count > 5000:
+            break
         local = _xml_local_name(elem.tag)
 
         # Count Lightroom/Camera Raw develop settings
@@ -608,7 +612,7 @@ def _parse_xmp_xml_details(xml_text):
                     'description': 'Description',
                     'subject': 'Keywords',
                 }
-                details[key_map[local]] = items if local == 'subject' else ', '.join(items)
+                details[key_map[local]] = items[:30] if local == 'subject' else ', '.join(items[:10])
         elif local in _XMP_INTERESTING_FIELDS and elem.text and elem.text.strip():
             details.setdefault(local, elem.text.strip())
 
@@ -623,12 +627,17 @@ def _parse_xmp_xml_details(xml_text):
 def extract_detailed_xmp_iptc(source_path):
     """
     Returns detailed structured XMP and IPTC metadata dictionaries plus raw byte sizes.
-    Works on JPEG segments (and Pillow-exposed XMP on PNG/WebP/TIFF/AVIF).
+    Reads bounded slices so large non-JPEG files do not allocate excessive RAM.
     """
     result = {'xmp': {}, 'iptc': {}, 'xmp_bytes': 0, 'iptc_bytes': 0}
     try:
         with open(source_path, 'rb') as f:
-            raw = f.read()
+            head = f.read(2)
+            if head == b'\xFF\xD8':
+                # Read up to 4 MB header window for JPEG segments (metadata always precedes SOS)
+                raw = head + f.read(4 * 1024 * 1024)
+            else:
+                raw = head + f.read(512 * 1024)
     except OSError:
         return result
 
@@ -636,6 +645,7 @@ def extract_detailed_xmp_iptc(source_path):
         try:
             segments, _ = _parse_jpeg_segments(raw)
         except ValueError:
+            # If metadata + SOS exceeded 4 MB (extremely rare), fall back safely
             return result
 
         for marker, payload in segments:
@@ -652,7 +662,7 @@ def extract_detailed_xmp_iptc(source_path):
                 result['iptc'].update(_parse_app13_iptc(payload))
         return result
 
-    # Non-JPEG fallback (PNG/WebP/TIFF/AVIF XMP packet if embedded)
+    # Non-JPEG fallback (PNG/WebP/TIFF/AVIF XMP packet if embedded near start of file)
     xmp_start = raw.find(b'<x:xmpmeta')
     if xmp_start != -1:
         xmp_end = raw.find(b'</x:xmpmeta>', xmp_start)

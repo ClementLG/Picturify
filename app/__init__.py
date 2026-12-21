@@ -107,6 +107,8 @@ def _register_security_hooks(app):
     @app.after_request
     def add_hardening_headers(response):
         response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Cross-Origin-Opener-Policy'] = 'same-origin'
+        response.headers['Cross-Origin-Resource-Policy'] = 'same-origin'
         # Prevent shared proxies or browsers from caching private photos/EXIF/API responses
         if not request.path.startswith('/static/'):
             response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'

@@ -341,7 +341,7 @@
                     <div class="columns is-multiline is-variable is-2">
                         {% for item in privacy_audit.findings %}
                         <div class="column is-6">
-                            <div class="p-2" style="border-left: 3px solid currentColor; border-radius: 0.25rem; background: rgba(128,128,128,0.06);">
+                            <div class="p-2 audit-finding {{ item.color }}">
                                 <p class="is-size-7 has-text-weight-semibold">
                                     <span class="tag {{ item.color }} is-light is-rounded mr-1">
                                         <i class="fas {{ item.icon }}"></i>

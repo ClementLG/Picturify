@@ -143,6 +143,8 @@ def _build_logo_stamp(logo_stream, base_width, base_height, scale_ratio, opacity
 
     try:
         with Image.open(io.BytesIO(raw)) as logo_img:
+            if (logo_img.format or '').upper() not in ('PNG', 'WEBP'):
+                return None
             if (logo_img.width * logo_img.height) > _MAX_LOGO_PIXELS:
                 return None
             logo_rgba = logo_img.convert('RGBA')
@@ -190,8 +192,9 @@ def _apply_stamp_to_layer(layer, stamp, position):
     if position == 'tile':
         rotated = stamp.rotate(30, expand=True, resample=Image.Resampling.BICUBIC)
         rw, rh = rotated.size
-        step_x = max(rw + int(width * 0.08), int(rw * 1.45))
-        step_y = max(rh + int(height * 0.08), int(rh * 1.65))
+        # Bound minimum tile step to >= 1/8th of image dimensions (caps total stamps & prevents CPU DoS)
+        step_x = max(rw + int(width * 0.08), int(rw * 1.45), max(1, width // 8))
+        step_y = max(rh + int(height * 0.08), int(rh * 1.65), max(1, height // 8))
         row_idx = 0
         for y in range(-rh // 2, height + rh, step_y):
             offset_x = (step_x // 2) if (row_idx % 2 == 1) else 0

@@ -41,8 +41,10 @@ RAW_EXTENSIONS = frozenset({'dng', 'cr2', 'cr3', 'nef', 'arw', 'orf', 'rw2', 'ra
 _CR3_CANON_META_UUID = bytes.fromhex('85c0b687820f11e08111f4ce462b6a48')
 _CR3_XMP_UUID = bytes.fromhex('be7acfcb97a942e89c71999491e3afac')
 
-# Max embedded JPEG candidates to probe (anti-DoS bound on huge RAW files)
+# Max embedded JPEG candidates and ISOBMFF boxes to probe (anti-DoS bounds on crafted RAW files)
 _MAX_JPEG_CANDIDATES = 16
+_MAX_ISOBMFF_BOXES = 2000
+_MAX_RAW_PIXELS = 50_000_000
 
 
 def is_raw_extension(ext):
@@ -172,11 +174,16 @@ def _parse_cr3_metadata_and_previews(data):
                 continue
             exif_dict[target_group][tid] = val
 
+    box_counter = [0]
+
     def walk(start, end, depth=0):
         nonlocal xmp_bytes
-        if depth > 6:
+        if depth > 6 or box_counter[0] >= _MAX_ISOBMFF_BOXES:
             return
         for box_type, p_start, p_end in _iter_isobmff_boxes(data, start, end):
+            box_counter[0] += 1
+            if box_counter[0] > _MAX_ISOBMFF_BOXES:
+                return
             if box_type in (b'moov', b'trak', b'mdia', b'minf', b'stbl'):
                 walk(p_start, p_end, depth + 1)
             elif box_type == b'uuid' and (p_end - p_start) > 16:
@@ -259,8 +266,10 @@ def _scan_embedded_jpegs(data, max_candidates=_MAX_JPEG_CANDIDATES):
                 with Image.open(io.BytesIO(cand)) as probe:
                     if probe.format == 'JPEG':
                         w, h = probe.size
-                        probe.load()
                         area = w * h
+                        if area > _MAX_RAW_PIXELS:
+                            continue
+                        probe.verify()
                         if area > best_area:
                             best_area = area
                             best_bytes = cand
@@ -286,9 +295,12 @@ def _pick_largest_valid_jpeg(candidates):
                 if probe.format != 'JPEG':
                     continue
                 w, h = probe.size
-                probe.load()
-                if (w * h) > best_area:
-                    best_area = w * h
+                area = w * h
+                if area > _MAX_RAW_PIXELS:
+                    continue
+                probe.verify()
+                if area > best_area:
+                    best_area = area
                     best_bytes = cand
         except Exception:
             continue
@@ -417,7 +429,8 @@ class RawHandler:
                 )
                 atomic_save_pil(img_to_save, dest_jpeg_path, **save_kwargs)
             if xmp_bytes:
-                raw_out = open(dest_jpeg_path, 'rb').read()
+                with open(dest_jpeg_path, 'rb') as f:
+                    raw_out = f.read()
                 atomic_write_bytes(
                     dest_jpeg_path,
                     _inject_exif_and_xmp_into_jpeg(raw_out, None, xmp_bytes),

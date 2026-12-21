@@ -87,6 +87,39 @@ body {
     color: var(--text-color);
 }
 
+[data-theme="dark"] .checkbox:hover {
+    color: #ffffff;
+}
+
+[data-theme="dark"] .file-cta {
+    background-color: var(--input-bg);
+    border-color: var(--input-border);
+    color: var(--text-color);
+}
+
+[data-theme="dark"] .file-name {
+    border-color: var(--input-border);
+    color: var(--text-color);
+}
+
+.audit-finding {
+    border-left: 3px solid #64748b;
+    border-radius: 0.25rem;
+    background: rgba(128, 128, 128, 0.06);
+}
+
+.audit-finding.is-danger {
+    border-left-color: #f14668;
+}
+
+.audit-finding.is-warning {
+    border-left-color: #f59e0b;
+}
+
+.audit-finding.is-info {
+    border-left-color: #3e8ed0;
+}
+
 /* Dark Mode Component Overrides */
 [data-theme="dark"] .upload-area {
     background-color: var(--input-bg);

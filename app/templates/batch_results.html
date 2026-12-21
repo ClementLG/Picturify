@@ -212,10 +212,9 @@
         }
 
         const batchQuality = document.getElementById('batch-quality');
-        const hiddenInputs = document.querySelectorAll('.batch-quality-input');
         if (batchQuality) {
             const sync = () => {
-                hiddenInputs.forEach(input => {
+                document.querySelectorAll('.batch-quality-input').forEach(input => {
                     input.value = batchQuality.value;
                 });
             };
