@@ -31,12 +31,25 @@
 
     <!-- Global Actions Bar -->
     <div class="notification is-light has-text-centered mb-5 shadow-sm">
-        <p class="heading mb-3">Apply to All Images</p>
+        <p class="heading mb-3">Apply to All Images ({{ batch_items|length }})</p>
+        <div class="field is-grouped is-grouped-centered is-grouped-multiline mb-3">
+            <div class="control">
+                <div class="select is-small">
+                    <select id="batch-quality" aria-label="Batch output quality">
+                        <option value="100" selected>Lossless / Original (100%)</option>
+                        <option value="90">High (90%)</option>
+                        <option value="80">Medium (80%)</option>
+                        <option value="60">Low (60%)</option>
+                    </select>
+                </div>
+            </div>
+        </div>
         <div class="buttons is-centered">
             <!-- Purify All -->
             <form action="{{ url_for('main.batch_action') }}" method="POST" style="margin-right:0.5rem;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="action" value="purify">
+                <input type="hidden" name="quality" class="batch-quality-input" value="100">
                 <button type="submit" class="button is-danger is-light is-small">
                     <span class="icon"><i class="fas fa-soap"></i></span>
                     <span>Purify All</span>
@@ -48,6 +61,7 @@
             <form action="{{ url_for('main.batch_action') }}" method="POST" style="margin-right:0.5rem;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="action" value="template_{{ t }}">
+                <input type="hidden" name="quality" class="batch-quality-input" value="100">
                 <button type="submit" class="button is-info is-light is-small">
                     <span class="icon"><i class="fas fa-magic"></i></span>
                     <span>{{ t|capitalize }} Mode</span>
@@ -59,17 +73,18 @@
 
     <!-- Grid View -->
     <div class="columns is-multiline is-variable is-4">
-        {% for filename in filenames %}
+        {% for item in batch_items %}
         <div class="column is-6-tablet is-4-desktop is-3-widescreen">
             <div class="card h-100 shadow-sm hover-elevate">
                 <div class="card-image" style="position: relative;">
                     <figure class="image is-4by3">
-                        <a href="{{ url_for('main.result', filename=filename) }}">
-                            <img src="{{ url_for('static', filename='uploads/' + filename) }}" alt="Image"
+                        <a href="{{ url_for('main.result', filename=item.filename) }}">
+                            <img src="{{ url_for('static', filename='uploads/' + item.filename) }}?v={{ item.mtime }}"
+                                alt="{{ item.display_name }}"
                                 style="object-fit: cover; border-radius: 0.25rem 0.25rem 0 0;">
                         </a>
                     </figure>
-                    <form action="{{ url_for('main.delete_batch_file', filename=filename) }}" method="POST"
+                    <form action="{{ url_for('main.delete_batch_file', filename=item.filename) }}" method="POST"
                         class="delete-btn-form">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <button type="submit" class="delete is-medium has-background-danger"
@@ -79,19 +94,14 @@
                 <div class="card-content p-3">
                     <div class="media mb-2">
                         <div class="media-content" style="overflow: hidden;">
-                            <p class="title is-6 is-ellipsis" title="{{ filename }}">{{ filename }}</p>
-                            <p class="subtitle is-7 has-text-grey">
-                                {% if filename.startswith('optimized_') %}
-                                <span class="tag is-info is-light is-rounded">Optimized</span>
-                                {% elif filename.startswith('purified_') %}
-                                <span class="tag is-success is-light is-rounded">Purified</span>
-                                {% else %}
-                                <span class="tag is-light is-rounded">Original</span>
-                                {% endif %}
-                            </p>
+                            <p class="title is-6 is-ellipsis" title="{{ item.display_name }}">{{ item.display_name }}</p>
+                            <div class="tags mb-0">
+                                <span class="tag {{ item.stage_class }} is-light is-rounded">{{ item.stage_label }}</span>
+                                <span class="tag is-light is-rounded">{{ item.size_human }}</span>
+                            </div>
                         </div>
                     </div>
-                    <a href="{{ url_for('main.result', filename=filename) }}"
+                    <a href="{{ url_for('main.result', filename=item.filename) }}"
                         class="button is-small is-fullwidth is-white border-dashed">
                         <span>Edit / View</span>
                     </a>
@@ -134,7 +144,7 @@
 
 <!-- Download Cleanup Modal -->
 <div class="modal" id="downloadModal">
-    <div class="modal-background"></div>
+    <div class="modal-background" onclick="closeDownloadModal()"></div>
     <div class="modal-card">
         <header class="modal-card-head">
             <p class="modal-card-title">Download Started</p>
@@ -145,7 +155,7 @@
             <p class="help is-danger">This will permanently remove the files from the server.</p>
         </section>
         <footer class="modal-card-foot">
-            <form action="{{ url_for('main.clear_batch') }}" method="POST">
+            <form action="{{ url_for('main.clear_batch') }}" method="POST" style="margin-right: 0.5rem;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button type="submit" class="button is-danger">Yes, End Session</button>
             </form>
@@ -156,15 +166,30 @@
 
 <script>
     function showDownloadModal() {
-        // Show modal after a short delay to allow form submit to register
         setTimeout(() => {
-            document.getElementById('downloadModal').classList.add('is-active');
+            const modal = document.getElementById('downloadModal');
+            if (modal) modal.classList.add('is-active');
         }, 500);
-        return true; // allow submission
+        return true;
     }
 
     function closeDownloadModal() {
-        document.getElementById('downloadModal').classList.remove('is-active');
+        const modal = document.getElementById('downloadModal');
+        if (modal) modal.classList.remove('is-active');
     }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        const batchQuality = document.getElementById('batch-quality');
+        const hiddenInputs = document.querySelectorAll('.batch-quality-input');
+        if (batchQuality) {
+            const sync = () => {
+                hiddenInputs.forEach(input => {
+                    input.value = batchQuality.value;
+                });
+            };
+            batchQuality.addEventListener('change', sync);
+            sync();
+        }
+    });
 </script>
 {% endblock %}

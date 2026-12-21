@@ -1,64 +1,390 @@
-
-import unittest
+import io
 import os
 import shutil
+import unittest
+
 from PIL import Image
-from app.services.image_handler import ImageHandler
-from app.services.exif_manager import ExifManager
-from app.services.watermark_manager import WatermarkManager
-from tests.utils import create_dummy_image, get_exif_data
-from tests.test_routes import TestConfig
-from app import create_app
 import piexif
+from werkzeug.datastructures import FileStorage
+
+from app import create_app
+from app.services.exif_manager import ExifManager
+from app.services.image_handler import ImageHandler
+from app.services.metadata_templates import MetadataTemplates
+from app.services.watermark_manager import WatermarkManager
+from tests.test_routes import TestConfig
+from tests.utils import create_dummy_image, get_exif_data, get_srgb_icc_profile
+
 
 class TestServices(unittest.TestCase):
     def setUp(self):
         self.app = create_app(TestConfig)
         self.app_context = self.app.app_context()
         self.app_context.push()
-        
-        # Ensure test directories exist
+
         os.makedirs(TestConfig.UPLOAD_FOLDER, exist_ok=True)
-        os.makedirs(TestConfig.PROCESSED_FOLDER, exist_ok=True)
-        
-        self.filename = os.path.join(TestConfig.UPLOAD_FOLDER, 'test_service_image.jpg')
-        create_dummy_image(self.filename)
+        self.icc = get_srgb_icc_profile()
 
     def tearDown(self):
         self.app_context.pop()
         if os.path.exists(TestConfig.UPLOAD_FOLDER):
-            shutil.rmtree(TestConfig.UPLOAD_FOLDER)
-        if os.path.exists(TestConfig.PROCESSED_FOLDER):
-            shutil.rmtree(TestConfig.PROCESSED_FOLDER)
+            shutil.rmtree(TestConfig.UPLOAD_FOLDER, ignore_errors=True)
 
-    def test_image_handler_resize(self):
-        """Test ImageHandler resize logic (mock or real)."""
-        # Assuming ImageHandler has methods to process image
-        # This is a placeholder since I haven't seen the exact ImageHandler implementation details 
-        # but following the plan.
-        pass
+    def test_jpeg_remove_exif_is_truly_lossless_and_preserves_icc(self):
+        """JPEG EXIF removal at quality=100 must keep exact pixels and ICC profile without re-encoding."""
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'photo.jpg')
+        exif_dict = {
+            '0th': {
+                piexif.ImageIFD.Make: b'Canon',
+                piexif.ImageIFD.Artist: b'Photographer',
+            },
+            'GPS': {
+                piexif.GPSIFD.GPSLatitude: ((48, 1), (51, 1), (2400, 100)),
+                piexif.GPSIFD.GPSLatitudeRef: b'N',
+                piexif.GPSIFD.GPSLongitude: ((2, 1), (21, 1), (800, 100)),
+                piexif.GPSIFD.GPSLongitudeRef: b'E',
+            },
+        }
+        create_dummy_image(src, format='JPEG', size=(120, 80), exif_data=exif_dict, icc_profile=self.icc, quality=82)
 
-    def test_exif_manager_remove(self):
-        """Test ExifManager removal logic."""
-        filename = os.path.join(TestConfig.UPLOAD_FOLDER, 'test_service_exif.jpg')
-        exif_dict = {"0th": {piexif.ImageIFD.Make: b"TestCamera"}}
-        create_dummy_image(filename, exif_data=exif_dict)
-        
-        # Verify EXIF exists
-        self.assertIsNotNone(get_exif_data(filename))
-        
-        # Act
-        ExifManager.remove_exif(filename)
-        
-        # Assert
-        # ExifManager saves to a new file prefixed with purified_ by default if no dest
-        purified_filename = os.path.join(TestConfig.UPLOAD_FOLDER, 'purified_test_service_exif.jpg')
-        self.assertTrue(os.path.exists(purified_filename))
-        self.assertIsNone(get_exif_data(purified_filename))
+        with Image.open(src) as orig:
+            orig_pixels = list(orig.getdata())
+            orig_icc = orig.info.get('icc_profile')
+        orig_size = os.path.getsize(src)
 
-    def test_watermark_manager(self):
-        """Test WatermarkManager (placeholder)."""
-        pass
+        out = ExifManager.remove_exif(src)
+        self.assertIsNotNone(out)
+        self.assertTrue(os.path.isfile(out))
+        self.assertIsNone(get_exif_data(out))
+
+        with Image.open(out) as purified:
+            self.assertEqual(list(purified.getdata()), orig_pixels)
+            self.assertEqual(purified.info.get('icc_profile'), orig_icc)
+
+        # Stripping metadata without re-encoding must strictly shrink the file (no JPEG bloat!)
+        self.assertLess(os.path.getsize(out), orig_size)
+
+    def test_jpeg_modify_delete_and_template_are_truly_lossless(self):
+        """Editing, deleting, and filtering JPEG EXIF must not alter a single pixel or drop ICC."""
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'edit_lossless.jpg')
+        exif_dict = {
+            '0th': {
+                piexif.ImageIFD.Make: b'Nikon',
+                piexif.ImageIFD.Software: b'Nikon NX',
+            },
+            'Exif': {
+                piexif.ExifIFD.ISOSpeedRatings: 400,
+                piexif.ExifIFD.FNumber: (28, 10),
+                piexif.ExifIFD.SceneType: b'\x01',
+            },
+        }
+        create_dummy_image(src, format='JPEG', size=(100, 80), exif_data=exif_dict, icc_profile=self.icc, quality=80)
+
+        with Image.open(src) as orig:
+            orig_pixels = list(orig.getdata())
+
+        # Modify EXIF (including Rational, UTF-8 UserComment, GPS)
+        modified = ExifManager.modify_exif(
+            src,
+            {
+                'Artist': 'Clément',
+                'FNumber': '1.8',
+                'ExposureTime': '1/250',
+                'UserComment': 'Photo été 2026',
+                'gps_lat': '48.856614',
+                'gps_lon': '2.352222',
+            },
+        )
+        self.assertIsNotNone(modified)
+        with Image.open(modified) as img:
+            self.assertEqual(list(img.getdata()), orig_pixels)
+            self.assertEqual(img.info.get('icc_profile'), self.icc)
+
+        data = ExifManager.get_exif_data(modified)
+        self.assertEqual(data.get('Artist'), 'Clément')
+        self.assertEqual(data.get('Software'), 'Nikon NX')  # Must NOT be overwritten
+        self.assertAlmostEqual(data.get('FNumber'), 1.8, places=2)
+        self.assertAlmostEqual(data.get('ExposureTime'), 1 / 250, places=4)
+        self.assertEqual(data.get('UserComment'), 'Photo été 2026')
+        lat, lon = ExifManager.get_lat_lon(data)
+        self.assertAlmostEqual(lat, 48.856614, places=4)
+        self.assertAlmostEqual(lon, 2.352222, places=4)
+
+        # Delete GPSInfo & Make
+        deleted = ExifManager.delete_tags(modified, ['GPSInfo', 'Make'])
+        self.assertIsNotNone(deleted)
+        with Image.open(deleted) as img:
+            self.assertEqual(list(img.getdata()), orig_pixels)
+        data2 = ExifManager.get_exif_data(deleted)
+        self.assertNotIn('GPSInfo', data2)
+        self.assertNotIn('Make', data2)
+        self.assertEqual(data2.get('Artist'), 'Clément')
+
+        # Apply privacy template (keeps Artist/Copyright, drops ISOSpeedRatings/FNumber/Software)
+        kept = MetadataTemplates.get_template('privacy')
+        optimized = ExifManager.keep_only_tags(deleted, kept)
+        self.assertIsNotNone(optimized)
+        with Image.open(optimized) as img:
+            self.assertEqual(list(img.getdata()), orig_pixels)
+            self.assertEqual(img.info.get('icc_profile'), self.icc)
+        data3 = ExifManager.get_exif_data(optimized)
+        self.assertEqual(data3.get('Artist'), 'Clément')
+        self.assertNotIn('ISOSpeedRatings', data3)
+        self.assertNotIn('Software', data3)
+
+    def test_keep_only_tags_on_image_without_exif_preserves_file(self):
+        """Applying a template to an image with NO EXIF must still produce the output file."""
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'no_exif.jpg')
+        create_dummy_image(src, format='JPEG', exif_data=None)
+
+        out = ExifManager.keep_only_tags(src, MetadataTemplates.get_template('flickr'))
+        self.assertIsNotNone(out)
+        self.assertTrue(os.path.isfile(out))
+
+    def test_png_remove_exif_is_lossless_and_preserves_alpha_and_icc(self):
+        """PNG metadata stripping must remove eXIf and tEXt while preserving alpha, ICC, and pixels."""
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'alpha.png')
+        exif_dict = {'0th': {piexif.ImageIFD.Make: b'Sony'}}
+        create_dummy_image(
+            src,
+            format='PNG',
+            size=(64, 64),
+            mode='RGBA',
+            exif_data=exif_dict,
+            icc_profile=self.icc,
+            png_text={'Author': 'SecretName', 'Comment': 'PrivateNote'},
+        )
+
+        with Image.open(src) as orig:
+            orig_pixels = list(orig.getdata())
+            self.assertEqual(orig.info.get('Author'), 'SecretName')
+
+        out = ExifManager.remove_exif(src)
+        self.assertIsNotNone(out)
+        with Image.open(out) as cleaned:
+            self.assertEqual(cleaned.mode, 'RGBA')
+            self.assertEqual(list(cleaned.getdata()), orig_pixels)
+            self.assertEqual(cleaned.info.get('icc_profile'), self.icc)
+            self.assertNotIn('exif', cleaned.info)
+            self.assertNotIn('Author', cleaned.info)
+            self.assertNotIn('Comment', cleaned.info)
+
+    def test_webp_lossless_remove_and_modify_exif(self):
+        """WebP EXIF strip and edit must preserve lossless pixels, alpha, and ICC."""
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'sample.webp')
+        exif_dict = {'0th': {piexif.ImageIFD.Make: b'Fujifilm'}}
+        create_dummy_image(src, format='WEBP', size=(64, 64), mode='RGBA', exif_data=exif_dict, icc_profile=self.icc)
+
+        with Image.open(src) as orig:
+            orig_pixels = list(orig.getdata())
+
+        edited = ExifManager.modify_exif(src, {'Copyright': '2026 Studio'})
+        self.assertIsNotNone(edited)
+        with Image.open(edited) as img:
+            self.assertEqual(list(img.getdata()), orig_pixels)
+            self.assertEqual(img.info.get('icc_profile'), self.icc)
+        self.assertEqual(ExifManager.get_exif_data(edited).get('Copyright'), '2026 Studio')
+
+        purified = ExifManager.remove_exif(edited)
+        self.assertIsNotNone(purified)
+        with Image.open(purified) as img:
+            self.assertEqual(list(img.getdata()), orig_pixels)
+            self.assertEqual(img.info.get('icc_profile'), self.icc)
+        self.assertEqual(ExifManager.get_exif_data(purified), {})
+
+    def test_orientation_transposed_on_purify_and_watermark(self):
+        """Rotated photos (Orientation=6) must stay upright after purify or watermark."""
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'rotated.jpg')
+        exif_dict = {'0th': {piexif.ImageIFD.Orientation: 6, piexif.ImageIFD.Make: b'Apple'}}
+        create_dummy_image(src, format='JPEG', size=(200, 100), exif_data=exif_dict, icc_profile=self.icc)
+
+        purified = ExifManager.remove_exif(src)
+        self.assertIsNotNone(purified)
+        with Image.open(purified) as img:
+            self.assertEqual(img.size, (100, 200))
+            self.assertEqual(img.info.get('icc_profile'), self.icc)
+            self.assertNotIn('exif', img.info)
+
+        watermarked = WatermarkManager.apply_watermark(src, '© 2026 Test', position='bottom-right', opacity=0.7)
+        self.assertIsNotNone(watermarked)
+        with Image.open(watermarked) as img:
+            self.assertEqual(img.size, (100, 200))
+            self.assertEqual(img.info.get('icc_profile'), self.icc)
+            self.assertEqual(img.getexif().get(274), 1)
+
+    def test_watermark_preserves_png_alpha(self):
+        """Watermarking an RGBA PNG must preserve transparency."""
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'transparent.png')
+        create_dummy_image(src, format='PNG', size=(120, 120), mode='RGBA', icc_profile=self.icc)
+
+        out = WatermarkManager.apply_watermark(src, '© Watermark', position='bottom-right', opacity=0.6)
+        self.assertIsNotNone(out)
+        with Image.open(out) as img:
+            self.assertEqual(img.mode, 'RGBA')
+            # Top-left corner was fully transparent and should remain transparent
+            self.assertEqual(img.getpixel((0, 0))[3], 0)
+            self.assertEqual(img.info.get('icc_profile'), self.icc)
+
+    def test_heic_conversion_preserves_exif_and_icc(self):
+        """Uploading a HEIC/HEIF photo must convert to JPEG while preserving EXIF and ICC profile."""
+        heif_buf = io.BytesIO()
+        img = Image.new('RGB', (80, 60), (40, 120, 200))
+        exif_bytes = piexif.dump({'0th': {piexif.ImageIFD.Make: b'Apple', piexif.ImageIFD.Model: b'iPhone 16 Pro'}})
+        img.save(heif_buf, format='HEIF', exif=exif_bytes, icc_profile=self.icc)
+        heif_buf.seek(0)
+
+        storage = FileStorage(stream=heif_buf, filename='IMG_1234.heic', content_type='image/heic')
+        saved_name = ImageHandler.save_image(storage)
+        self.assertIsNotNone(saved_name)
+        self.assertTrue(saved_name.endswith('.jpg'))
+
+        saved_path = ImageHandler.get_path(saved_name)
+        exif_data = ExifManager.get_exif_data(saved_path)
+        self.assertEqual(exif_data.get('Make'), 'Apple')
+        self.assertEqual(exif_data.get('Model'), 'iPhone 16 Pro')
+        with Image.open(saved_path) as converted:
+            self.assertEqual(converted.info.get('icc_profile'), self.icc)
+
+    def test_non_ascii_filename_and_path_traversal_and_storage_limit(self):
+        """Non-ASCII uploads succeed, path traversal is blocked, and storage limit cleans oldest files."""
+        buf = io.BytesIO()
+        Image.new('RGB', (32, 32), 'green').save(buf, format='JPEG')
+        buf.seek(0)
+
+        storage = FileStorage(stream=buf, filename='日本語_éé.jpg', content_type='image/jpeg')
+        saved = ImageHandler.save_image(storage)
+        self.assertIsNotNone(saved)
+        self.assertTrue(ImageHandler.file_exists(saved))
+
+        # Path traversal & empty checks
+        self.assertIsNone(ImageHandler.get_path(''))
+        self.assertIsNone(ImageHandler.get_path('../../../etc/passwd'))
+
+        # Storage limit enforcement (must not fail on double remove)
+        self.app.config['MAX_STORED_FILES'] = 2
+        for i in range(4):
+            p = os.path.join(TestConfig.UPLOAD_FOLDER, f'file_{i}.jpg')
+            create_dummy_image(p, size=(20, 20))
+        ImageHandler.enforce_storage_limit()
+        remaining = [f for f in os.listdir(TestConfig.UPLOAD_FOLDER) if os.path.isfile(os.path.join(TestConfig.UPLOAD_FOLDER, f))]
+        self.assertLessEqual(len(remaining), 2)
+
+    def test_gps_equator_and_southern_western_hemisphere(self):
+        """GPS parsing must handle 0.0 coordinates and S/W hemispheres accurately."""
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'gps_zero.jpg')
+        create_dummy_image(src, format='JPEG')
+
+        mod_eq = ExifManager.modify_exif(src, {'gps_lat': '0.0', 'gps_lon': '0.0'})
+        lat, lon = ExifManager.get_lat_lon(ExifManager.get_exif_data(mod_eq))
+        self.assertEqual(lat, 0.0)
+        self.assertEqual(lon, 0.0)
+
+        mod_sw = ExifManager.modify_exif(src, {'gps_lat': '-33.868820', 'gps_lon': '-70.669265'})
+        lat2, lon2 = ExifManager.get_lat_lon(ExifManager.get_exif_data(mod_sw))
+        self.assertAlmostEqual(lat2, -33.868820, places=4)
+        self.assertAlmostEqual(lon2, -70.669265, places=4)
+
+        cleared = ExifManager.modify_exif(mod_sw, {'clear_gps': True})
+        lat3, lon3 = ExifManager.get_lat_lon(ExifManager.get_exif_data(cleared))
+        self.assertIsNone(lat3)
+        self.assertIsNone(lon3)
+
+    def test_lightroom_xmp_iptc_and_thumbnail_scrubbing(self):
+        """Deleting Software must also scrub Lightroom from XMP (CreatorTool/History) and IPTC, and watermark drops EXIF thumbnail."""
+        import struct
+        from app.services.lossless_io import (
+            PHOTOSHOP_IRB_HEADER,
+            XMP_HEADER,
+            _parse_jpeg_segments,
+            _serialize_jpeg_segments,
+            atomic_write_bytes,
+        )
+
+        # Build a realistic Lightroom-exported JPEG with EXIF + thumbnail + XMP + IPTC
+        thumb_buf = io.BytesIO()
+        Image.new('RGB', (32, 24), (200, 100, 50)).save(thumb_buf, format='JPEG')
+        exif_dict = {
+            '0th': {
+                piexif.ImageIFD.Make: b'Canon',
+                piexif.ImageIFD.Software: b'Adobe Photoshop Lightroom Classic 14.0 (Windows)',
+                piexif.ImageIFD.Artist: b'Clement',
+            },
+            '1st': {piexif.ImageIFD.Compression: 6},
+            'thumbnail': thumb_buf.getvalue(),
+        }
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'lightroom.jpg')
+        create_dummy_image(src, format='JPEG', size=(100, 80), exif_data=exif_dict, icc_profile=self.icc)
+
+        # Inject XMP APP1 + IPTC APP13 segments cleanly into the JPEG
+        xmp_xml = (
+            '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+            '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            '<rdf:Description rdf:about="" '
+            'xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
+            'xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/" '
+            'xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+            'xmp:CreatorTool="Adobe Photoshop Lightroom Classic 14.0 (Windows)">'
+            '<xmpMM:History><rdf:Seq><rdf:li stEvt:softwareAgent="Adobe Photoshop Lightroom Classic 14.0"/></rdf:Seq></xmpMM:History>'
+            '<dc:creator><rdf:Seq><rdf:li>Clement</rdf:li></rdf:Seq></dc:creator>'
+            '</rdf:Description></rdf:RDF></x:xmpmeta>'
+            '<?xpacket end="w"?>'
+        ).encode('utf-8')
+        xmp_payload = XMP_HEADER + xmp_xml
+
+        # IPTC IIM Record 2: dataset 65 (OriginatingProgram) + dataset 80 (By-line)
+        prog = b'Adobe Photoshop Lightroom'
+        author = b'Clement'
+        iim = (
+            b'\x1c\x02\x41' + struct.pack('>H', len(prog)) + prog
+            + b'\x1c\x02\x50' + struct.pack('>H', len(author)) + author
+        )
+        irb_block = b'8BIM' + struct.pack('>H', 0x0404) + b'\x00\x00' + struct.pack('>I', len(iim)) + iim
+        if len(iim) & 1:
+            irb_block += b'\x00'
+        app13_payload = PHOTOSHOP_IRB_HEADER + irb_block
+
+        raw = open(src, 'rb').read()
+        segs, tail = _parse_jpeg_segments(raw)
+        segs.append((0xE1, xmp_payload))
+        segs.append((0xED, app13_payload))
+        atomic_write_bytes(src, _serialize_jpeg_segments(segs, tail))
+
+        with Image.open(src) as orig:
+            orig_pixels = list(orig.getdata())
+
+        # Viewer must surface XMP, IPTC, and Thumbnail
+        meta = ExifManager.get_exif_data(src)
+        self.assertIn('XMP', meta)
+        self.assertIn('Lightroom', meta['XMP'])
+        self.assertIn('IPTC', meta)
+        self.assertIn('Thumbnail', meta)
+
+        # Deleting ONLY 'Software' must scrub Lightroom from EXIF, XMP, AND IPTC losslessly!
+        cleaned = ExifManager.delete_tags(src, ['Software'])
+        self.assertIsNotNone(cleaned)
+        cleaned_bytes = open(cleaned, 'rb').read()
+        self.assertNotIn(b'Lightroom', cleaned_bytes)
+        self.assertIn(b'Clement', cleaned_bytes)  # Unrelated fields remain intact!
+        with Image.open(cleaned) as img:
+            self.assertEqual(list(img.getdata()), orig_pixels)
+            self.assertEqual(img.info.get('icc_profile'), self.icc)
+
+        # Explicit deletion of XMP, IPTC, Thumbnail removes them completely
+        stripped = ExifManager.delete_tags(cleaned, ['XMP', 'IPTC', 'Thumbnail'])
+        meta_after = ExifManager.get_exif_data(stripped)
+        self.assertNotIn('XMP', meta_after)
+        self.assertNotIn('IPTC', meta_after)
+        self.assertNotIn('Thumbnail', meta_after)
+        self.assertEqual(meta_after.get('Artist'), 'Clement')
+
+        # Watermarking must strip embedded EXIF thumbnail so un-watermarked original is never leaked
+        wm = WatermarkManager.apply_watermark(src, '© 2026 Test')
+        wm_exif = get_exif_data(wm)
+        self.assertIsNotNone(wm_exif)
+        self.assertFalse(wm_exif.get('thumbnail'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,55 +1,66 @@
-
 import os
-import io
-from PIL import Image
+from PIL import Image, ImageCms
+from PIL.PngImagePlugin import PngInfo
 import piexif
 
-def create_dummy_image(filename, format='JPEG', size=(100, 100), exif_data=None):
+
+def get_srgb_icc_profile():
+    return ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+
+
+def create_dummy_image(
+    filename,
+    format='JPEG',
+    size=(100, 100),
+    exif_data=None,
+    mode='RGB',
+    icc_profile=None,
+    png_text=None,
+    quality=85,
+):
     """
-    Creates a dummy image with optional EXIF data.
+    Creates a realistic non-uniform test image with optional EXIF, ICC profile, and PNG text metadata.
     """
-    image = Image.new('RGB', size, color='red')
-    
-    exif_bytes = None
-    if exif_data:
-        exif_bytes = piexif.dump(exif_data)
-    
-    if format == 'JPEG':
-        if exif_bytes:
-            image.save(filename, format=format, exif=exif_bytes)
-        else:
-            image.save(filename, format=format)
+    if mode == 'RGBA':
+        image = Image.new('RGBA', size, (0, 0, 0, 0))
+        px = image.load()
+        for y in range(size[1]):
+            for x in range(size[0]):
+                alpha = 0 if x < size[0] // 4 else 255
+                px[x, y] = ((x * 3) % 256, (y * 5) % 256, ((x + y) * 2) % 256, alpha)
     else:
-        # PNG and others might verify differently, but Pillow handles basic saving
-        image.save(filename, format=format)
-    
+        image = Image.new(mode, size)
+        px = image.load()
+        for y in range(size[1]):
+            for x in range(size[0]):
+                px[x, y] = ((x * 3) % 256, (y * 5) % 256, ((x + y) * 2) % 256)
+
+    save_kwargs = {'format': format}
+    if exif_data:
+        save_kwargs['exif'] = piexif.dump(exif_data)
+    if icc_profile:
+        save_kwargs['icc_profile'] = icc_profile
+
+    if format == 'JPEG':
+        save_kwargs['quality'] = quality
+    elif format == 'PNG' and png_text:
+        pnginfo = PngInfo()
+        for k, v in png_text.items():
+            pnginfo.add_text(k, v)
+        save_kwargs['pnginfo'] = pnginfo
+    elif format == 'WEBP':
+        save_kwargs['lossless'] = True
+
+    image.save(filename, **save_kwargs)
     return filename
 
-def create_heavy_dummy_image(filename, target_size_mb):
-    """
-    Creates a dummy JPEG image approximately of the target size in MB.
-    """
-    # Create a large image
-    # 1 MB is roughly 1024*1024 pixels with 3 channels (RGB) uncompressed, 
-    # but JPEG compression reduces this. We'll use a larger dimension.
-    # A 5000x5000 image is 25MP.
-    
-    # Simpler approach: Create a file with random bytes but valid header? 
-    # No, Pillow needs to open it.
-    # Let's write valid JPEG data then append junk?
-    # Better: Create a large canvas.
-    
-    side = int((target_size_mb * 1024 * 1024 / 3) ** 0.5) * 2 # Crude approximation
-    image = Image.new('RGB', (side, side), color='blue')
-    image.save(filename, "JPEG", quality=100) # Max quality to maximize size
-    return filename
 
 def get_exif_data(filename):
-    """Returns EXIF data as a dict."""
+    """Returns raw piexif dict if EXIF bytes are present, else None."""
     try:
-        img = Image.open(filename)
-        if 'exif' in img.info:
-            return piexif.load(img.info['exif'])
-        return None
+        with Image.open(filename) as img:
+            if 'exif' in img.info:
+                return piexif.load(img.info['exif'])
+            return None
     except Exception:
         return None

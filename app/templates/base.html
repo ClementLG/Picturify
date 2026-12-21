@@ -6,6 +6,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Picturify - Purify Your Images</title>
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='img/logo.svg') }}">
+    <!-- Apply saved theme early to prevent flash of wrong theme -->
+    <script>
+        if (localStorage.getItem('theme') === 'dark') {
+            document.documentElement.setAttribute('data-theme', 'dark');
+        }
+    </script>
+
     <!-- Google Fonts: Inter -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -16,14 +23,9 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 
     <!-- Custom CSS -->
-    <!-- Custom CSS -->
     <link rel="stylesheet" href="{{ url_for('static', filename='css/custom.css') }}">
 
-    <!-- Leaflet Map -->
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
-    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+    {% block head %}{% endblock %}
 </head>
 
 <body style="display: flex; flex-direction: column; min-height: 100vh; overflow-y: auto;">
@@ -53,9 +55,10 @@
                         </span>
                     </a>
                     <a href="{{ url_for('main.about') }}" class="navbar-item" title="About & Disclaimer">
-                        <span class="icon" style="color: var(--info);"><i class="fas fa-info-circle"></i></span>
+                        <span class="icon has-text-info"><i class="fas fa-info-circle"></i></span>
                     </a>
-                    <a href="https://github.com/ClementLG/Picturify" target="_blank" class="navbar-item">
+                    <a href="https://github.com/ClementLG/Picturify" target="_blank" rel="noopener noreferrer"
+                        class="navbar-item">
                         <span class="icon"><i class="fab fa-github"></i></span>
                         <span>Source</span>
                     </a>
@@ -69,14 +72,16 @@
 
     <section class="section" style="flex: 1; display: flex; flex-direction: column; justify-content: center;">
         <div class="container" style="width: 100%;">
-            {% with messages = get_flashed_messages() %}
+            {% with messages = get_flashed_messages(with_categories=true) %}
             {% if messages %}
             <div class="columns is-centered">
                 <div class="column is-half">
-                    {% for message in messages %}
-                    <div class="notification is-warning is-light shadow-sm fade-in-up">
-                        <button class="delete"></button>
-                        <span class="icon mr-2"><i class="fas fa-exclamation-triangle"></i></span>
+                    {% for category, message in messages %}
+                    {% set notif_class = 'is-success' if category == 'success' else ('is-danger' if category == 'danger' else ('is-info' if category == 'info' else 'is-warning')) %}
+                    {% set notif_icon = 'fa-check-circle' if category == 'success' else ('fa-exclamation-circle' if category == 'danger' else ('fa-info-circle' if category == 'info' else 'fa-exclamation-triangle')) %}
+                    <div class="notification {{ notif_class }} is-light shadow-sm fade-in-up">
+                        <button class="delete" aria-label="Dismiss notification"></button>
+                        <span class="icon mr-2"><i class="fas {{ notif_icon }}"></i></span>
                         {{ message }}
                     </div>
                     {% endfor %}
@@ -92,7 +97,7 @@
     <footer class="footer mt-auto" style="background: transparent; padding: 2rem 1.5rem;">
         <div class="content has-text-centered has-text-grey-light">
             <p>
-                <strong>Picturify</strong> &copy; 2025. Designed with <span style="color: #ec4899;">&hearts;</span>
+                <strong>Picturify</strong> &copy; 2026. Designed with <span style="color: #ec4899;">&hearts;</span>
             </p>
         </div>
     </footer>
@@ -104,10 +109,7 @@
             const icon = document.getElementById('theme-icon');
             const html = document.documentElement;
 
-            // Check local storage
-            const currentTheme = localStorage.getItem('theme');
-            if (currentTheme === 'dark') {
-                html.setAttribute('data-theme', 'dark');
+            if (html.getAttribute('data-theme') === 'dark') {
                 icon.classList.replace('fa-moon', 'fa-sun');
             }
 

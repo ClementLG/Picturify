@@ -1,167 +1,344 @@
-import os
-import uuid
 import logging
-from werkzeug.utils import secure_filename
-from flask import current_app
+import os
+import random
+import re
+import threading
 import time
+import uuid
+
+from flask import current_app
 from PIL import Image
+import pillow_heif
+from werkzeug.utils import secure_filename
+
+from app.services.exif_manager import STAGE_PREFIXES, build_save_kwargs
+from app.services.lossless_io import atomic_save_pil
 
 
 logger = logging.getLogger(__name__)
 
-import pillow_heif
-
-# Register HEIF opener
+# Register HEIF/HEIC opener with Pillow
 pillow_heif.register_heif_opener()
+
+_UUID_PREFIX_RE = re.compile(r'^[0-9a-f]{32}_')
+_CLEANUP_LOCK = threading.Lock()
+_LAST_CLEANUP_TS = 0.0
+
+FORMAT_TO_MIME = {
+    'JPEG': 'image/jpeg',
+    'JPG': 'image/jpeg',
+    'PNG': 'image/png',
+    'WEBP': 'image/webp',
+    'TIFF': 'image/tiff',
+    'HEIF': 'image/heif',
+    'HEIC': 'image/heic',
+}
+
 
 class ImageHandler:
     @staticmethod
     def allowed_file(filename):
-        return '.' in filename and \
-               filename.rsplit('.', 1)[1].lower() in current_app.config['ALLOWED_EXTENSIONS']
+        if not filename or '.' not in filename:
+            return False
+        ext = filename.rsplit('.', 1)[1].lower()
+        return ext in current_app.config['ALLOWED_EXTENSIONS']
 
     @staticmethod
     def save_image(file):
-        if not file or not ImageHandler.allowed_file(file.filename):
+        if not file or not file.filename or not ImageHandler.allowed_file(file.filename):
             return None
-        
-        # Basic Magic Number Check (Skipped for HEIC as imghdr doesn't support it well)
-        # We rely on PIL to verify it later
-        
+
         ImageHandler.enforce_storage_limit()
-        
-        filename = secure_filename(file.filename)
-        ext = filename.rsplit('.', 1)[1].lower()
-        
-        # Create a unique filename
+
+        # Extract extension BEFORE secure_filename so non-ASCII stems (e.g. "éé.jpg") don't break
+        original_ext = file.filename.rsplit('.', 1)[1].lower()
+        safe_name = secure_filename(file.filename)
+        if not safe_name or '.' not in safe_name:
+            safe_name = f"image.{original_ext}"
+
+        stem, ext = safe_name.rsplit('.', 1)
+        ext = ext.lower()
+        if not stem:
+            stem = 'image'
+
         unique_id = uuid.uuid4().hex
-        
-        if ext in ['heic', 'heif']:
-            # Convert to JPG
-            filename = f"{filename.rsplit('.', 1)[0]}.jpg"
-            unique_filename = f"{unique_id}_{filename}"
-            file_path = os.path.join(current_app.config['UPLOAD_FOLDER'], unique_filename)
-            
+        upload_folder = current_app.config['UPLOAD_FOLDER']
+        os.makedirs(upload_folder, exist_ok=True)
+
+        if ext in ('heic', 'heif'):
+            unique_filename = f"{unique_id}_{stem}.jpg"
+            file_path = os.path.join(upload_folder, unique_filename)
+            temp_path = os.path.join(upload_folder, f".tmp_{unique_id}.{ext}")
+
             try:
-                # Save temp heic
-                temp_path = os.path.join(current_app.config['UPLOAD_FOLDER'], f"{unique_id}_temp.{ext}")
                 file.save(temp_path)
-                
+                quality = current_app.config.get('IMAGE_QUALITY', 100)
+                subsampling = current_app.config.get('IMAGE_SUBSAMPLING', 0)
+
                 with Image.open(temp_path) as img:
-                    img.convert('RGB').save(file_path, 'JPEG', quality=95)
-                
-                # Remove temp file
-                os.remove(temp_path)
-                
+                    exif_bytes = img.info.get('exif')
+                    img_to_save, save_kwargs = build_save_kwargs(
+                        img,
+                        'JPEG',
+                        quality=quality,
+                        subsampling=subsampling,
+                        exif_bytes=exif_bytes,
+                    )
+                    atomic_save_pil(img_to_save, file_path, **save_kwargs)
             except Exception as e:
-                logger.error(f"Error converting HEIC: {e}")
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
+                logger.error(f"Error converting HEIC/HEIF: {e}")
+                if os.path.exists(file_path):
+                    try:
+                        os.remove(file_path)
+                    except OSError:
+                        pass
                 return None
+            finally:
+                if os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
         else:
-            unique_filename = f"{unique_id}_{filename}"
-            file_path = os.path.join(current_app.config['UPLOAD_FOLDER'], unique_filename)
-            
+            unique_filename = f"{unique_id}_{stem}.{ext}"
+            file_path = os.path.join(upload_folder, unique_filename)
             try:
                 file.save(file_path)
             except Exception as e:
-                logger.error(f"Error saving file: {e}")
+                logger.error(f"Error saving uploaded file: {e}")
                 return None
 
-        # Deep Verification using PIL
+        # Deep verification using Pillow (detects corrupt or spoofed files)
         try:
             with Image.open(file_path) as img:
                 img.verify()
         except Exception as e:
             logger.error(f"Invalid image file (PIL verification failed): {e}")
             if os.path.exists(file_path):
-                os.remove(file_path)
+                try:
+                    os.remove(file_path)
+                except OSError:
+                    pass
             return None
 
         return unique_filename
 
     @staticmethod
     def get_path(filename):
-        # Prevent Path Traversal by enforcing secure_filename
-        return os.path.join(current_app.config['UPLOAD_FOLDER'], secure_filename(filename))
+        """
+        Safely resolves a stored filename within UPLOAD_FOLDER.
+        Returns None if filename is empty or attempts path traversal.
+        """
+        if not filename or not isinstance(filename, str):
+            return None
+
+        if '/' in filename or '\\' in filename or '..' in filename:
+            return None
+
+        safe_name = secure_filename(filename)
+        if not safe_name or safe_name != filename:
+            return None
+
+        upload_root = os.path.abspath(current_app.config['UPLOAD_FOLDER'])
+        resolved = os.path.abspath(os.path.join(upload_root, safe_name))
+        try:
+            if os.path.commonpath([upload_root, resolved]) != upload_root:
+                return None
+        except ValueError:
+            return None
+
+        if resolved == upload_root:
+            return None
+        return resolved
+
+    @staticmethod
+    def file_exists(filename):
+        file_path = ImageHandler.get_path(filename)
+        return bool(file_path and os.path.isfile(file_path))
 
     @staticmethod
     def delete_file(filename):
-        if not filename: return
+        if not filename:
+            return
         file_path = ImageHandler.get_path(filename)
-        if os.path.exists(file_path):
+        if file_path and os.path.isfile(file_path):
             try:
                 os.remove(file_path)
-            except Exception as e:
+            except OSError as e:
                 logger.error(f"Error deleting file {filename}: {e}")
+
+    @staticmethod
+    def get_display_name(filename, keep_stage_prefix=False):
+        """Strips the internal 32-char UUID prefix (and optionally stage prefix) for clean UI/download names."""
+        if not filename:
+            return ''
+        stage = ''
+        rest = filename
+        for prefix in STAGE_PREFIXES:
+            if rest.startswith(prefix):
+                stage = prefix
+                rest = rest[len(prefix):]
+                break
+        rest = _UUID_PREFIX_RE.sub('', rest, count=1)
+        return f"{stage}{rest}" if keep_stage_prefix else rest
+
+    @staticmethod
+    def get_stage_badge(filename):
+        """Returns (label, bulma_class) for a stored filename."""
+        if not filename:
+            return ('Original', 'is-light')
+        if filename.startswith('purified_'):
+            return ('Purified', 'is-success')
+        if filename.startswith('optimized_'):
+            return ('Optimized', 'is-info')
+        if filename.startswith('formatted_'):
+            return ('Edited', 'is-warning')
+        if filename.startswith('watermarked_'):
+            return ('Watermarked', 'is-link')
+        return ('Original', 'is-light')
+
+    @staticmethod
+    def get_mime_type(file_path):
+        """Detects the real image MIME type via Pillow."""
+        try:
+            with Image.open(file_path) as img:
+                fmt = (img.format or 'JPEG').upper()
+                return FORMAT_TO_MIME.get(fmt, f"image/{fmt.lower()}")
+        except Exception:
+            ext = os.path.splitext(file_path)[1].lstrip('.').upper()
+            return FORMAT_TO_MIME.get(ext, 'application/octet-stream')
+
+    @staticmethod
+    def format_file_size(num_bytes):
+        for unit in ('B', 'KB', 'MB', 'GB'):
+            if num_bytes < 1024 or unit == 'GB':
+                return f"{num_bytes:.1f} {unit}" if unit != 'B' else f"{num_bytes} B"
+            num_bytes /= 1024.0
+        return f"{num_bytes:.1f} GB"
+
+    @staticmethod
+    def get_image_info(file_path):
+        """Returns lightweight image metadata (dimensions, format, size, ICC presence, mtime)."""
+        info = {
+            'width': None,
+            'height': None,
+            'format': 'Unknown',
+            'mode': None,
+            'size_bytes': 0,
+            'size_human': '0 B',
+            'has_icc': False,
+            'mtime': 0,
+            'mime_type': 'application/octet-stream',
+        }
+        try:
+            stat = os.stat(file_path)
+            info['size_bytes'] = stat.st_size
+            info['size_human'] = ImageHandler.format_file_size(stat.st_size)
+            info['mtime'] = int(stat.st_mtime)
+            with Image.open(file_path) as img:
+                info['width'], info['height'] = img.size
+                fmt = (img.format or 'Unknown').upper()
+                info['format'] = fmt
+                info['mode'] = img.mode
+                info['has_icc'] = 'icc_profile' in img.info
+                info['mime_type'] = FORMAT_TO_MIME.get(fmt, f"image/{fmt.lower()}")
+        except Exception as e:
+            logger.debug(f"Could not inspect image info for {file_path}: {e}")
+        return info
 
     @staticmethod
     def enforce_storage_limit():
         upload_folder = current_app.config['UPLOAD_FOLDER']
         max_files = current_app.config.get('MAX_STORED_FILES', 100)
-        
+
         if not os.path.exists(upload_folder):
             return
 
-        # List all files with full path
         files = []
-        for f in os.listdir(upload_folder):
-            fp = os.path.join(upload_folder, f)
-            if os.path.isfile(fp):
-                files.append(fp)
-        
-        # If we are strictly below or equal limit, do nothing
+        try:
+            with os.scandir(upload_folder) as entries:
+                for entry in entries:
+                    if entry.is_file() and not entry.name.startswith('.tmp_'):
+                        try:
+                            files.append((entry.stat().st_mtime, entry.path))
+                        except OSError:
+                            pass
+        except OSError as e:
+            logger.error(f"Error listing upload folder: {e}")
+            return
+
         if len(files) < max_files:
             return
-            
-        # Sort by modification time (oldest first)
-        files.sort(key=os.path.getmtime)
-        
-        # Calculate how many to remove. 
-        # We want to remove enough so that after adding 1 new file, we are still within limit.
+
+        files.sort(key=lambda item: item[0])
         num_to_remove = len(files) - max_files + 1
-        
-        for i in range(num_to_remove):
+
+        for _, file_path in files[:num_to_remove]:
             try:
-                os.remove(files[i])
-                os.remove(files[i])
-            except Exception as e:
-                logger.error(f"Error removing old file {files[i]}: {e}")
+                os.remove(file_path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                logger.error(f"Error removing old file {file_path}: {e}")
 
     @staticmethod
-    def cleanup_old_files(max_age_seconds=3600):
+    def maybe_cleanup():
         """
-        Removes files older than max_age_seconds.
-        Optimized to avoid scanning thousands of files on every request.
+        Triggers a non-blocking background cleanup based on probability and a
+        minimum interval throttle, so web requests are never stalled by disk scans.
         """
-        upload_folder = current_app.config['UPLOAD_FOLDER']
-        now = time.time()
-        
-        if not os.path.exists(upload_folder):
+        global _LAST_CLEANUP_TS
+
+        prob = current_app.config.get('CLEANUP_PROBABILITY', 0.25)
+        if random.random() >= prob:
             return
 
-        # Optimization: Don't scan ALL files every time.
-        # Scan a random subset or stop after deleting a few?
-        # A simple approach for synchronous web requests is to limit the scan.
+        min_interval = current_app.config.get('CLEANUP_MIN_INTERVAL_SECONDS', 30)
+        now = time.monotonic()
+
+        with _CLEANUP_LOCK:
+            if now - _LAST_CLEANUP_TS < min_interval:
+                return
+            _LAST_CLEANUP_TS = now
+
+        upload_folder = current_app.config['UPLOAD_FOLDER']
+        max_age = current_app.config.get('MAX_FILE_AGE_SECONDS', 600)
+
+        thread = threading.Thread(
+            target=ImageHandler._cleanup_directory,
+            args=(upload_folder, max_age),
+            daemon=True,
+        )
+        thread.start()
+
+    @staticmethod
+    def cleanup_old_files(max_age_seconds=3600, upload_folder=None):
+        """Synchronously removes expired files from UPLOAD_FOLDER."""
+        folder = upload_folder or current_app.config['UPLOAD_FOLDER']
+        ImageHandler._cleanup_directory(folder, max_age_seconds)
+
+    @staticmethod
+    def _cleanup_directory(upload_folder, max_age_seconds):
+        if not upload_folder or not os.path.exists(upload_folder):
+            return
+
+        now = time.time()
         try:
-             # Just listdir can be slow if directory is huge, but it's the fastest way to get handles.
-            files = os.listdir(upload_folder)
-            
-            # If we have too many files, just check a random sample of them (e.g. 50)
-            # This ensures we don't block for long even if there are 10,000 files.
-            import random
-            if len(files) > 50:
-                files = random.sample(files, 50)
-                
-            for filename in files:
-                file_path = os.path.join(upload_folder, filename)
-                # Ensure we only check files
-                if os.path.isfile(file_path):
-                    try:
-                        # cached stat call?
-                        if os.stat(file_path).st_mtime < now - max_age_seconds:
-                            os.remove(file_path)
-                    except OSError:
-                        pass # File might have been deleted by another thread/process
+            with os.scandir(upload_folder) as entries:
+                file_entries = [e for e in entries if e.is_file()]
+
+            if len(file_entries) > 100:
+                file_entries = random.sample(file_entries, 100)
+
+            for entry in file_entries:
+                try:
+                    age = now - entry.stat().st_mtime
+                    # Leave active temp files alone unless orphaned (> 5 minutes old)
+                    if entry.name.startswith('.tmp_') and age < 300:
+                        continue
+                    if age > max_age_seconds:
+                        os.remove(entry.path)
+                except OSError:
+                    pass
         except Exception as e:
             logger.error(f"Error during cleanup: {e}")
