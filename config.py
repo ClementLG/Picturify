@@ -53,30 +53,35 @@ def _get_or_create_secret_key():
     if env_key:
         return env_key
 
-    # Store auto-generated fallback secret inside private app instance/ dir (never /tmp)
-    os.makedirs(INSTANCE_DIR, exist_ok=True)
-    key_path = os.path.join(INSTANCE_DIR, '.secret_key')
-    try:
-        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # Prefer writable private data directory (parent of UPLOAD_FOLDER if set, else instance/)
+    upload_env = os.environ.get('UPLOAD_FOLDER')
+    candidate_dirs = []
+    if upload_env:
+        candidate_dirs.append(os.path.dirname(os.path.abspath(upload_env)))
+    candidate_dirs.append(INSTANCE_DIR)
+
+    for key_dir in candidate_dirs:
         try:
-            generated = secrets.token_hex(32)
-            os.write(fd, generated.encode('ascii'))
-            _logger.warning(
-                "SECRET_KEY environment variable is not set; generated an instance secret key."
-            )
-            return generated
-        finally:
-            os.close(fd)
-    except FileExistsError:
-        try:
-            with open(key_path, 'r', encoding='ascii') as f:
-                existing = f.read().strip()
-                if existing:
-                    return existing
+            os.makedirs(key_dir, exist_ok=True)
+            key_path = os.path.join(key_dir, '.secret_key')
+            try:
+                fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    generated = secrets.token_hex(32)
+                    os.write(fd, generated.encode('ascii'))
+                    _logger.warning(
+                        "SECRET_KEY environment variable is not set; generated a local secret key."
+                    )
+                    return generated
+                finally:
+                    os.close(fd)
+            except FileExistsError:
+                with open(key_path, 'r', encoding='ascii') as f:
+                    existing = f.read().strip()
+                    if existing:
+                        return existing
         except OSError:
-            pass
-    except OSError:
-        pass
+            continue
     return secrets.token_hex(32)
 
 
@@ -107,6 +112,7 @@ class Config:
     # Rate limiting (sliding window per client IP)
     RATE_LIMIT_ENABLED = _get_bool_env('RATE_LIMIT_ENABLED', True)
     RATE_LIMIT_UPLOAD_PER_MIN = _get_int_env('RATE_LIMIT_UPLOAD_PER_MIN', 30, min_val=1)
+    RATE_LIMIT_CHUNK_PER_MIN = _get_int_env('RATE_LIMIT_CHUNK_PER_MIN', 300, min_val=10)
     RATE_LIMIT_API_PER_MIN = _get_int_env('RATE_LIMIT_API_PER_MIN', 30, min_val=1)
     RATE_LIMIT_ACTION_PER_MIN = _get_int_env('RATE_LIMIT_ACTION_PER_MIN', 60, min_val=1)
 

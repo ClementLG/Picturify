@@ -390,6 +390,39 @@ class TestRoutes(unittest.TestCase):
         remaining_parts = [f for f in os.listdir(TestConfig.UPLOAD_FOLDER) if f.endswith('.part')]
         self.assertEqual(remaining_parts, [])
 
+        # 4. Cannot abuse a single upload_token to upload more distinct file_ids than file_count
+        init3 = self.client.post('/upload/init', json={'file_count': 1})
+        token3 = init3.get_json()['upload_token']
+        r_ok = self.client.post(
+            '/upload/chunk',
+            data={
+                'upload_token': token3,
+                'file_id': 'c' * 32,
+                'filename': 'first.jpg',
+                'chunk_index': '0',
+                'total_chunks': '2',
+                'chunk_size': str(chunk_size),
+                'chunk': (io.BytesIO(chunks[0]), 'chunk.bin'),
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r_ok.status_code, 200)
+        r_extra = self.client.post(
+            '/upload/chunk',
+            data={
+                'upload_token': token3,
+                'file_id': 'd' * 32,
+                'filename': 'second_uninvited.jpg',
+                'chunk_index': '0',
+                'total_chunks': '2',
+                'chunk_size': str(chunk_size),
+                'chunk': (io.BytesIO(chunks[0]), 'chunk.bin'),
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r_extra.status_code, 400)
+        self.client.post('/upload/abort', json={'upload_token': token3})
+
 
 if __name__ == '__main__':
     unittest.main()

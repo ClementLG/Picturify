@@ -225,6 +225,7 @@ def upload_init():
     session['active_upload'] = {
         'token': upload_token,
         'files': [],
+        'file_ids': [],
         'expected': file_count,
         'skipped': 0,
     }
@@ -240,6 +241,16 @@ def upload_init():
 @main.route('/upload/chunk', methods=['POST'])
 def upload_chunk():
     """Receives a single idempotent chunk of a file and validates/commits on the final chunk."""
+    if current_app.config.get('RATE_LIMIT_ENABLED', True):
+        limit = int(current_app.config.get('RATE_LIMIT_CHUNK_PER_MIN', 300))
+        client_ip = request.remote_addr or 'unknown'
+        allowed, retry_after = rate_limiter.is_allowed(f'chunk:{client_ip}', limit, 60)
+        if not allowed:
+            resp = jsonify({'error': 'Too many upload chunks. Please slow down.'})
+            resp.status_code = 429
+            resp.headers['Retry-After'] = str(retry_after)
+            return resp
+
     active = session.get('active_upload')
     upload_token = request.form.get('upload_token', '')
     if not isinstance(active, dict) or not upload_token or active.get('token') != upload_token:
@@ -249,6 +260,16 @@ def upload_chunk():
     original_filename = request.form.get('filename', '')
     if not _HEX32_RE.match(file_id) or not original_filename:
         return jsonify({'error': 'Invalid chunk parameters.'}), 400
+
+    # Prevent abusing one upload_token to create more partial files than declared in /upload/init
+    seen_ids = list(active.get('file_ids', []))
+    expected_count = int(active.get('expected', 1))
+    if file_id not in seen_ids:
+        if len(seen_ids) >= expected_count:
+            return jsonify({'error': 'Upload file count limit exceeded for this session.'}), 400
+        seen_ids.append(file_id)
+        active['file_ids'] = seen_ids
+        session['active_upload'] = active
 
     if not ImageHandler.allowed_file(original_filename):
         return jsonify({'error': f'Unsupported file type: {original_filename}'}), 400
@@ -285,10 +306,13 @@ def upload_chunk():
         return jsonify({'error': 'File exceeds maximum allowed size.'}), 413
 
     upload_folder = current_app.config['UPLOAD_FOLDER']
-    os.makedirs(upload_folder, exist_ok=True)
     part_path = os.path.join(upload_folder, f".tmp_chunk_{upload_token}_{file_id}.part")
 
+    if chunk_index == 0:
+        ImageHandler.enforce_storage_limit()
+
     try:
+        os.makedirs(upload_folder, exist_ok=True)
         mode = 'r+b' if os.path.exists(part_path) else 'wb'
         with open(part_path, mode) as fp:
             fp.seek(offset)
@@ -296,7 +320,7 @@ def upload_chunk():
             if chunk_index == total_chunks - 1:
                 fp.truncate(end_pos)
     except OSError as e:
-        current_app.logger.error(f"Chunk write error: {e}")
+        current_app.logger.error(f"Chunk write error in {upload_folder}: {e}")
         return jsonify({'error': 'Failed to store upload chunk.'}), 500
 
     if chunk_index < total_chunks - 1:
