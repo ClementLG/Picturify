@@ -1,17 +1,84 @@
+from urllib.parse import urlparse
+
 from flask import Flask, flash, jsonify, redirect, request, url_for
-from flask_wtf.csrf import CSRFProtect, CSRFError
 from flask_talisman import Talisman
+from flask_wtf.csrf import CSRFError, CSRFProtect
+from PIL import Image
+from werkzeug.middleware.proxy_fix import ProxyFix
+
 from config import Config
+
+
+CONTENT_SECURITY_POLICY = {
+    'default-src': ["'self'"],
+    'script-src': ["'self'", 'https://unpkg.com'],
+    'style-src': [
+        "'self'",
+        "'unsafe-inline'",
+        'https://fonts.googleapis.com',
+        'https://cdn.jsdelivr.net',
+        'https://cdnjs.cloudflare.com',
+        'https://unpkg.com',
+    ],
+    'font-src': [
+        "'self'",
+        'https://fonts.gstatic.com',
+        'https://cdnjs.cloudflare.com',
+    ],
+    'img-src': [
+        "'self'",
+        'data:',
+        'blob:',
+        'https://*.tile.openstreetmap.org',
+    ],
+    'connect-src': ["'self'"],
+    'object-src': ["'none'"],
+    'base-uri': ["'self'"],
+    'frame-ancestors': ["'none'"],
+    'form-action': ["'self'"],
+}
 
 
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
 
-    # Security Plugins
+    # Cap Pillow decompression bomb threshold globally
+    max_pixels = app.config.get('MAX_IMAGE_PIXELS', 50_000_000)
+    Image.MAX_IMAGE_PIXELS = max_pixels
+
+    # Respect X-Forwarded-* headers when deployed behind a reverse proxy (Nginx/Traefik/Caddy)
+    proxy_count = app.config.get('PROXY_FIX_COUNT', 0)
+    if proxy_count > 0:
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app,
+            x_for=proxy_count,
+            x_proto=proxy_count,
+            x_host=proxy_count,
+            x_prefix=proxy_count,
+        )
+
+    # Security Plugins: CSRF + Strict Security Headers + Nonce-based CSP
     csrf = CSRFProtect(app)
-    # Enable Security Headers, disable CSP (for inline scripts/Leaflet) and HTTPS redirect
-    Talisman(app, content_security_policy=None, force_https=False)
+    force_https = bool(app.config.get('FORCE_HTTPS', False))
+    Talisman(
+        app,
+        content_security_policy=CONTENT_SECURITY_POLICY,
+        content_security_policy_nonce_in=['script-src'],
+        force_https=force_https,
+        strict_transport_security=force_https,
+        session_cookie_secure=bool(app.config.get('SESSION_COOKIE_SECURE', force_https)),
+        frame_options='DENY',
+        referrer_policy='strict-origin-when-cross-origin',
+        permissions_policy={
+            'camera': '()',
+            'microphone': '()',
+            'geolocation': '()',
+            'payment': '()',
+            'usb': '()',
+            'browsing-topics': '()',
+        },
+    )
 
     config_class.init_app(app)
 
@@ -22,6 +89,7 @@ def create_app(config_class=Config):
     csrf.exempt(api_blueprint)
     app.register_blueprint(api_blueprint, url_prefix='/api/v1')
 
+    _register_security_hooks(app)
     _register_error_handlers(app)
 
     return app
@@ -29,6 +97,29 @@ def create_app(config_class=Config):
 
 def _is_api_request():
     return request.path.startswith('/api/')
+
+
+def _is_safe_redirect_url(target):
+    """Prevents Open Redirects by ensuring target URL is strictly same-origin."""
+    if not target:
+        return False
+    ref_url = urlparse(request.host_url)
+    test_url = urlparse(target)
+    return (
+        test_url.scheme in ('http', 'https', '')
+        and (test_url.netloc == '' or test_url.netloc == ref_url.netloc)
+    )
+
+
+def _register_security_hooks(app):
+    @app.after_request
+    def add_hardening_headers(response):
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        # Prevent shared proxies or browsers from caching private photos/EXIF/API responses
+        if not request.path.startswith('/static/'):
+            response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
+            response.headers['Pragma'] = 'no-cache'
+        return response
 
 
 def _register_error_handlers(app):
@@ -41,12 +132,23 @@ def _register_error_handlers(app):
         flash(msg, 'danger')
         return redirect(url_for('main.index'))
 
+    @app.errorhandler(429)
+    def too_many_requests(_error):
+        msg = 'Too many requests. Please wait a moment and try again.'
+        if _is_api_request():
+            return jsonify({'error': msg}), 429
+        flash(msg, 'warning')
+        return redirect(url_for('main.index'))
+
     @app.errorhandler(CSRFError)
     def handle_csrf_error(error):
         if _is_api_request():
             return jsonify({'error': error.description}), 400
         flash('Session expired or invalid security token. Please try again.', 'warning')
-        return redirect(request.referrer or url_for('main.index'))
+        ref = request.referrer
+        if _is_safe_redirect_url(ref):
+            return redirect(ref)
+        return redirect(url_for('main.index'))
 
     @app.errorhandler(404)
     def not_found(_error):

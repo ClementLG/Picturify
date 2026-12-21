@@ -11,15 +11,14 @@
             </a>
         </div>
         <div class="level-right">
-            <form action="{{ url_for('main.clear_batch') }}" method="POST" class="mr-2">
+            <form action="{{ url_for('main.clear_batch') }}" method="POST" class="mr-2" id="clear-batch-form">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                <button type="submit" class="button is-danger is-light"
-                    onclick="return confirm('Are you sure you want to delete all files?');">
+                <button type="submit" class="button is-danger is-light">
                     <span class="icon"><i class="fas fa-trash-alt"></i></span>
                     <span>Start Over</span>
                 </button>
             </form>
-            <form action="{{ url_for('main.download_batch') }}" method="POST" onsubmit="showDownloadModal()">
+            <form action="{{ url_for('main.download_batch') }}" method="POST" id="download-batch-form">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button type="submit" class="button is-primary">
                     <span class="icon"><i class="fas fa-file-archive"></i></span>
@@ -79,7 +78,7 @@
                 <div class="card-image" style="position: relative;">
                     <figure class="image is-4by3">
                         <a href="{{ url_for('main.result', filename=item.filename) }}">
-                            <img src="{{ url_for('static', filename='uploads/' + item.filename) }}?v={{ item.mtime }}"
+                            <img src="{{ url_for('main.preview', filename=item.filename) }}?v={{ item.mtime }}"
                                 alt="{{ item.display_name }}"
                                 style="object-fit: cover; border-radius: 0.25rem 0.25rem 0 0;">
                         </a>
@@ -144,11 +143,11 @@
 
 <!-- Download Cleanup Modal -->
 <div class="modal" id="downloadModal">
-    <div class="modal-background" onclick="closeDownloadModal()"></div>
+    <div class="modal-background close-batch-modal"></div>
     <div class="modal-card">
         <header class="modal-card-head">
             <p class="modal-card-title">Download Started</p>
-            <button class="delete" aria-label="close" onclick="closeDownloadModal()"></button>
+            <button type="button" class="delete close-batch-modal" aria-label="close"></button>
         </header>
         <section class="modal-card-body">
             <p>Your download has started. Do you want to end your session and delete these files from the server?</p>
@@ -159,26 +158,40 @@
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button type="submit" class="button is-danger">Yes, End Session</button>
             </form>
-            <button class="button" onclick="closeDownloadModal()">No, Keep Files</button>
+            <button type="button" class="button close-batch-modal">No, Keep Files</button>
         </footer>
     </div>
 </div>
 
-<script>
-    function showDownloadModal() {
-        setTimeout(() => {
-            const modal = document.getElementById('downloadModal');
-            if (modal) modal.classList.add('is-active');
-        }, 500);
-        return true;
-    }
-
-    function closeDownloadModal() {
-        const modal = document.getElementById('downloadModal');
-        if (modal) modal.classList.remove('is-active');
-    }
-
+<script nonce="{{ csp_nonce() }}">
     document.addEventListener('DOMContentLoaded', () => {
+        const modal = document.getElementById('downloadModal');
+        const closeModal = () => {
+            if (modal) modal.classList.remove('is-active');
+        };
+
+        document.querySelectorAll('.close-batch-modal').forEach(el => {
+            el.addEventListener('click', closeModal);
+        });
+
+        const clearForm = document.getElementById('clear-batch-form');
+        if (clearForm) {
+            clearForm.addEventListener('submit', (e) => {
+                if (!confirm('Are you sure you want to delete all files?')) {
+                    e.preventDefault();
+                }
+            });
+        }
+
+        const downloadForm = document.getElementById('download-batch-form');
+        if (downloadForm) {
+            downloadForm.addEventListener('submit', () => {
+                setTimeout(() => {
+                    if (modal) modal.classList.add('is-active');
+                }, 500);
+            });
+        }
+
         const batchQuality = document.getElementById('batch-quality');
         const hiddenInputs = document.querySelectorAll('.batch-quality-input');
         if (batchQuality) {

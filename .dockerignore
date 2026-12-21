@@ -1,0 +1,16 @@
+.git
+.gitignore
+.env
+.env.*
+instance/
+app/static/uploads/
+tests/
+imgs/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+test_upload.py
+check_versions.py
+docker-compose*.yml
+README.md

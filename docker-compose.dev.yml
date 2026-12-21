@@ -6,3 +6,4 @@ services:
       - .:/app
     environment:
       - FLASK_ENV=development
+      - FLASK_HOST=0.0.0.0

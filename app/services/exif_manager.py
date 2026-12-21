@@ -571,13 +571,17 @@ class ExifManager:
             if changes.get('clear_gps'):
                 exif_dict['GPS'] = {}
 
+            processed_fields = 0
             for key, value in changes.items():
                 if key == 'clear_gps':
                     continue
+                if processed_fields >= 50:
+                    break
                 if value is None or str(value).strip() == '':
                     continue
 
-                str_val = str(value).strip()
+                processed_fields += 1
+                str_val = str(value).strip()[:2000]
 
                 # GPS Handling
                 if key == 'gps_lat':

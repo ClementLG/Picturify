@@ -37,7 +37,7 @@
             <div class="card p-1 mb-5 sticky-card">
                 <div class="card-image">
                     <figure class="image is-4by3 confirm-img" style="border-radius: 0.5rem; overflow: hidden;">
-                        <img src="{{ url_for('static', filename='uploads/' + filename) }}?v={{ image_info.mtime }}"
+                        <img src="{{ url_for('main.preview', filename=filename) }}?v={{ image_info.mtime }}"
                             alt="{{ display_name }}" class="preview-img">
                     </figure>
                 </div>
@@ -153,7 +153,7 @@
                             <label class="label is-small">Text</label>
                             <div class="control">
                                 <input class="input is-small" type="text" name="watermark_text"
-                                    placeholder="e.g. © 2026 Me" required>
+                                    placeholder="e.g. © 2026 Me" maxlength="200" required>
                             </div>
                         </div>
 
@@ -430,11 +430,11 @@
 </div>
 
 <div class="modal" id="download-modal">
-    <div class="modal-background"></div>
+    <div class="modal-background close-download-modal"></div>
     <div class="modal-card">
         <header class="modal-card-head">
             <p class="modal-card-title">Download Started</p>
-            <button class="delete" aria-label="close" onclick="closeModal()"></button>
+            <button type="button" class="delete close-download-modal" aria-label="close"></button>
         </header>
         <section class="modal-card-body">
             <p>Your download has started.</p>
@@ -445,7 +445,7 @@
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
                 <button type="submit" class="button is-danger">Finish Session</button>
             </form>
-            <button class="button" onclick="closeModal()">Continue Editing</button>
+            <button type="button" class="button close-download-modal">Continue Editing</button>
         </footer>
     </div>
 </div>
@@ -465,7 +465,7 @@
     }
 </style>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
     document.addEventListener('DOMContentLoaded', () => {
         const triggerDownload = {{ trigger_download|tojson }};
         const qualitySelect = document.getElementById('global-quality');
@@ -518,8 +518,9 @@
             }, 500);
         }
 
-        const bg = modal ? modal.querySelector('.modal-background') : null;
-        if (bg) bg.addEventListener('click', closeModal);
+        document.querySelectorAll('.close-download-modal').forEach(el => {
+            el.addEventListener('click', closeModal);
+        });
 
         // Sync quality selector to all action forms
         if (qualitySelect) {

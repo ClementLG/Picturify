@@ -84,7 +84,7 @@ class WatermarkManager:
         if not text or not str(text).strip():
             return None
 
-        text = str(text).strip()
+        text = str(text).strip()[:200]
         if position not in VALID_POSITIONS:
             position = 'bottom-right'
 

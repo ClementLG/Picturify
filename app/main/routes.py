@@ -1,16 +1,30 @@
 from concurrent.futures import ThreadPoolExecutor
 import io
 import os
+import tempfile
 import zipfile
 
-from flask import current_app, flash, redirect, render_template, request, send_file, session, url_for
+from flask import (
+    current_app,
+    flash,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    session,
+    url_for,
+)
 from PIL import Image
 
 from app.main import main
 from app.services.exif_manager import ExifManager, build_save_kwargs
 from app.services.image_handler import ImageHandler
 from app.services.metadata_templates import MetadataTemplates
+from app.services.rate_limiter import rate_limit, rate_limiter
 from app.services.watermark_manager import WatermarkManager
+
+
+_MAX_SESSION_OWNED_FILES = 50
 
 
 def _parse_quality(raw_value):
@@ -20,6 +34,35 @@ def _parse_quality(raw_value):
     except (TypeError, ValueError):
         return default_q
     return max(1, min(100, q))
+
+
+def _register_owned_files(filenames):
+    """Records uploaded filenames in the caller's signed session to prevent IDOR."""
+    owned = list(session.get('owned_files', []))
+    for fname in filenames:
+        if fname and fname not in owned:
+            owned.append(fname)
+    session['owned_files'] = owned[-_MAX_SESSION_OWNED_FILES:]
+    session.permanent = True
+
+
+def _is_owned_file(filename):
+    if not filename:
+        return False
+    return (
+        filename in session.get('owned_files', [])
+        or filename in session.get('batch_files', [])
+    )
+
+
+def _get_owned_file_path(filename):
+    """Returns resolved path only if the file belongs to this session and exists on disk."""
+    if not _is_owned_file(filename):
+        return None
+    file_path = ImageHandler.get_path(filename)
+    if not file_path or not os.path.isfile(file_path):
+        return None
+    return file_path
 
 
 def _get_valid_batch_files():
@@ -33,27 +76,28 @@ def _get_valid_batch_files():
     return valid
 
 
-def _sync_batch_filename(old_filename, new_filename=None):
-    """Keeps session['batch_files'] in sync when a single file is renamed or deleted."""
-    batch = session.get('batch_files')
-    if not batch or old_filename not in batch:
-        return
-    if new_filename is None:
-        updated = [f for f in batch if f != old_filename]
-    else:
-        updated = [new_filename if f == old_filename else f for f in batch]
-    if updated:
-        session['batch_files'] = updated
-    else:
-        session.pop('batch_files', None)
+def _sync_session_filename(old_filename, new_filename=None):
+    """Keeps both session['owned_files'] and session['batch_files'] in sync on rename/delete."""
+    for key in ('owned_files', 'batch_files'):
+        items = session.get(key)
+        if not items or old_filename not in items:
+            continue
+        if new_filename is None:
+            updated = [f for f in items if f != old_filename]
+        else:
+            updated = [new_filename if f == old_filename else f for f in items]
+        if updated:
+            session[key] = updated
+        else:
+            session.pop(key, None)
 
 
 def _finalize_file_replacement(old_filename, new_path):
-    """Deletes the superseded file if renamed and syncs the batch session."""
+    """Deletes the superseded file if renamed and updates session ownership."""
     new_filename = os.path.basename(new_path)
     if new_filename != old_filename:
         ImageHandler.delete_file(old_filename)
-        _sync_batch_filename(old_filename, new_filename)
+        _sync_session_filename(old_filename, new_filename)
     return new_filename
 
 
@@ -62,6 +106,16 @@ def index():
     max_batch = current_app.config.get('MAX_BATCH_SIZE', 10)
 
     if request.method == 'POST':
+        if current_app.config.get('RATE_LIMIT_ENABLED', True):
+            limit = int(current_app.config.get('RATE_LIMIT_UPLOAD_PER_MIN', 30))
+            client_ip = request.remote_addr or 'unknown'
+            allowed, retry_after = rate_limiter.is_allowed(f'upload:{client_ip}', limit, 60)
+            if not allowed:
+                flash('Too many uploads. Please wait a moment and try again.', 'warning')
+                resp = redirect(url_for('main.index'))
+                resp.headers['Retry-After'] = str(retry_after)
+                return resp
+
         ImageHandler.maybe_cleanup()
 
         if 'image' not in request.files:
@@ -95,6 +149,8 @@ def index():
             flash('No valid image files could be processed. Supported formats: JPG, PNG, WEBP, HEIC, TIFF.', 'danger')
             return redirect(request.url)
 
+        _register_owned_files(saved_filenames)
+
         if skipped_count > 0:
             flash(f'{skipped_count} unsupported or corrupted file(s) were skipped.', 'warning')
 
@@ -112,10 +168,20 @@ def about():
     return render_template('about.html')
 
 
+@main.route('/preview/<filename>')
+def preview(filename):
+    """Serves a private preview ONLY to the session that owns the uploaded file."""
+    file_path = _get_owned_file_path(filename)
+    if not file_path:
+        return 'File not found', 404
+    mime_type = ImageHandler.get_mime_type(file_path)
+    return send_file(file_path, mimetype=mime_type, conditional=False)
+
+
 @main.route('/result/<filename>')
 def result(filename):
-    file_path = ImageHandler.get_path(filename)
-    if not file_path or not os.path.isfile(file_path):
+    file_path = _get_owned_file_path(filename)
+    if not file_path:
         flash('File not found or expired.', 'warning')
         return redirect(url_for('main.index'))
 
@@ -145,8 +211,8 @@ def result(filename):
 
 @main.route('/download/<filename>')
 def download(filename):
-    file_path = ImageHandler.get_path(filename)
-    if not file_path or not os.path.isfile(file_path):
+    file_path = _get_owned_file_path(filename)
+    if not file_path:
         return 'File not found', 404
 
     quality = _parse_quality(request.args.get('quality', 100))
@@ -179,14 +245,15 @@ def download(filename):
 
 
 @main.route('/delete_selected/<filename>', methods=['POST'])
+@rate_limit('action', 'RATE_LIMIT_ACTION_PER_MIN', default_limit=60)
 def delete_selected(filename):
     ImageHandler.maybe_cleanup()
-    file_path = ImageHandler.get_path(filename)
-    if not file_path or not os.path.isfile(file_path):
+    file_path = _get_owned_file_path(filename)
+    if not file_path:
         flash('File not found.', 'warning')
         return redirect(url_for('main.index'))
 
-    selected_tags = request.form.getlist('selected_tags')
+    selected_tags = request.form.getlist('selected_tags')[:100]
     if not selected_tags:
         flash('No tags selected.', 'info')
         return redirect(url_for('main.result', filename=filename))
@@ -202,10 +269,11 @@ def delete_selected(filename):
 
 
 @main.route('/purify/<filename>', methods=['POST'])
+@rate_limit('action', 'RATE_LIMIT_ACTION_PER_MIN', default_limit=60)
 def purify(filename):
     ImageHandler.maybe_cleanup()
-    file_path = ImageHandler.get_path(filename)
-    if not file_path or not os.path.isfile(file_path):
+    file_path = _get_owned_file_path(filename)
+    if not file_path:
         flash('File not found.', 'warning')
         return redirect(url_for('main.index'))
 
@@ -222,10 +290,11 @@ def purify(filename):
 
 
 @main.route('/apply_template/<filename>', methods=['POST'])
+@rate_limit('action', 'RATE_LIMIT_ACTION_PER_MIN', default_limit=60)
 def apply_template(filename):
     ImageHandler.maybe_cleanup()
-    file_path = ImageHandler.get_path(filename)
-    if not file_path or not os.path.isfile(file_path):
+    file_path = _get_owned_file_path(filename)
+    if not file_path:
         flash('File not found.', 'warning')
         return redirect(url_for('main.index'))
 
@@ -253,8 +322,9 @@ def apply_template(filename):
 
 @main.route('/finish/<filename>', methods=['POST'])
 def finish(filename):
-    ImageHandler.delete_file(filename)
-    _sync_batch_filename(filename, new_filename=None)
+    if _is_owned_file(filename):
+        ImageHandler.delete_file(filename)
+        _sync_session_filename(filename, new_filename=None)
     flash('Session finished. File cleanup completed.', 'info')
     if _get_valid_batch_files():
         return redirect(url_for('main.batch_result'))
@@ -262,10 +332,11 @@ def finish(filename):
 
 
 @main.route('/edit/<filename>', methods=['POST'])
+@rate_limit('action', 'RATE_LIMIT_ACTION_PER_MIN', default_limit=60)
 def edit(filename):
     ImageHandler.maybe_cleanup()
-    file_path = ImageHandler.get_path(filename)
-    if not file_path or not os.path.isfile(file_path):
+    file_path = _get_owned_file_path(filename)
+    if not file_path:
         flash('File not found.', 'warning')
         return redirect(url_for('main.index'))
 
@@ -302,10 +373,11 @@ def edit(filename):
 
 
 @main.route('/watermark/<filename>', methods=['POST'])
+@rate_limit('action', 'RATE_LIMIT_ACTION_PER_MIN', default_limit=60)
 def watermark(filename):
     ImageHandler.maybe_cleanup()
-    file_path = ImageHandler.get_path(filename)
-    if not file_path or not os.path.isfile(file_path):
+    file_path = _get_owned_file_path(filename)
+    if not file_path:
         flash('File not found.', 'warning')
         return redirect(url_for('main.index'))
 
@@ -370,6 +442,7 @@ def batch_result():
 
 
 @main.route('/batch_action', methods=['POST'])
+@rate_limit('action', 'RATE_LIMIT_ACTION_PER_MIN', default_limit=60)
 def batch_action():
     ImageHandler.maybe_cleanup()
     filenames = _get_valid_batch_files()
@@ -425,6 +498,7 @@ def batch_action():
             new_fname = os.path.basename(out_path)
             if new_fname != old_fname:
                 ImageHandler.delete_file(old_fname)
+                _sync_session_filename(old_fname, new_fname)
             new_filenames.append(new_fname)
             processed_count += 1
         else:
@@ -436,16 +510,17 @@ def batch_action():
 
 
 @main.route('/download_batch', methods=['POST'])
+@rate_limit('action', 'RATE_LIMIT_ACTION_PER_MIN', default_limit=60)
 def download_batch():
     filenames = _get_valid_batch_files()
     if not filenames:
         flash('No files to download.', 'warning')
         return redirect(url_for('main.index'))
 
-    # Use ZIP_STORED because JPEG/PNG/WebP are already compressed; avoids wasted CPU
-    memory_file = io.BytesIO()
+    # SpooledTemporaryFile caps RAM usage at 10 MB and spills larger ZIPs cleanly to disk
+    spooled = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode='w+b')
     used_arcnames = {}
-    with zipfile.ZipFile(memory_file, 'w', zipfile.ZIP_STORED) as zf:
+    with zipfile.ZipFile(spooled, 'w', zipfile.ZIP_STORED) as zf:
         for fname in filenames:
             file_path = ImageHandler.get_path(fname)
             if not file_path or not os.path.isfile(file_path):
@@ -462,9 +537,9 @@ def download_batch():
 
             zf.write(file_path, arcname=arcname)
 
-    memory_file.seek(0)
+    spooled.seek(0)
     return send_file(
-        memory_file,
+        spooled,
         mimetype='application/zip',
         as_attachment=True,
         download_name='picturify_batch.zip',
@@ -477,6 +552,7 @@ def delete_batch_file(filename):
     if filename in current_batch:
         current_batch.remove(filename)
         ImageHandler.delete_file(filename)
+        _sync_session_filename(filename, new_filename=None)
         flash(f'Removed {ImageHandler.get_display_name(filename)}.', 'info')
         if current_batch:
             session['batch_files'] = current_batch
@@ -494,6 +570,7 @@ def clear_batch():
     current_batch = session.get('batch_files', [])
     for fname in current_batch:
         ImageHandler.delete_file(fname)
+        _sync_session_filename(fname, new_filename=None)
 
     session.pop('batch_files', None)
     flash('Batch cleared and files deleted.', 'info')

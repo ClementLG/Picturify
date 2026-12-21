@@ -8,6 +8,7 @@ from PIL import Image
 import piexif
 
 from app import create_app
+from app.services.rate_limiter import rate_limiter
 from config import Config
 from tests.utils import create_dummy_image, get_exif_data, get_srgb_icc_profile
 
@@ -16,6 +17,8 @@ class TestConfig(Config):
     TESTING = True
     WTF_CSRF_ENABLED = False
     CLEANUP_PROBABILITY = 0.0
+    RATE_LIMIT_ENABLED = False
+    PROXY_FIX_COUNT = 0
     UPLOAD_FOLDER = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tests', 'uploads'
     )
@@ -209,6 +212,102 @@ class TestRoutes(unittest.TestCase):
             # Verify ZIP_STORED (no wasted deflate compression on images)
             for info in zf.infolist():
                 self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+
+    def test_security_idor_protection_and_private_preview(self):
+        """A different session (User B) must not view, preview, download, edit, or delete User A's photo."""
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'private.jpg')
+        create_dummy_image(src, format='JPEG', exif_data={'0th': {piexif.ImageIFD.Make: b'Canon'}})
+
+        user_a = self.app.test_client()
+        user_b = self.app.test_client()
+
+        with open(src, 'rb') as f:
+            resp = user_a.post('/', data={'image': (f, 'private.jpg')}, content_type='multipart/form-data')
+        self.assertEqual(resp.status_code, 302)
+        fname = resp.location.rsplit('/result/', 1)[1]
+
+        # Owner (User A) can preview & download
+        with user_a.get(f'/preview/{fname}') as r:
+            self.assertEqual(r.status_code, 200)
+            self.assertIn('no-store', r.headers.get('Cache-Control', ''))
+            self.assertEqual(r.headers.get('X-Content-Type-Options'), 'nosniff')
+
+        # Attacker (User B) is blocked on every single endpoint
+        self.assertEqual(user_b.get(f'/preview/{fname}').status_code, 404)
+        self.assertEqual(user_b.get(f'/download/{fname}').status_code, 404)
+        self.assertEqual(user_b.get(f'/result/{fname}').status_code, 302)
+        self.assertEqual(user_b.post(f'/edit/{fname}', data={'Artist': 'Hacker'}).status_code, 302)
+        self.assertEqual(user_b.post(f'/purify/{fname}').status_code, 302)
+        self.assertEqual(user_b.post(f'/finish/{fname}').status_code, 302)
+
+        # User A's file must still exist untouched after User B's attempts
+        self.assertTrue(os.path.isfile(os.path.join(TestConfig.UPLOAD_FOLDER, fname)))
+
+    def test_security_headers_nonce_csp_and_spoofed_upload_rejection(self):
+        """Responses must send strict nonce-based CSP and security headers, and reject spoofed SVG/HTML uploads."""
+        resp = self.client.get('/')
+        self.assertEqual(resp.status_code, 200)
+        csp = resp.headers.get('Content-Security-Policy', '')
+        self.assertIn('nonce-', csp)
+        self.assertIn("object-src 'none'", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        # Ensure script-src does NOT allow unsafe-inline
+        script_part = [p for p in csp.split(';') if 'script-src' in p][0]
+        self.assertNotIn('unsafe-inline', script_part)
+        self.assertEqual(resp.headers.get('X-Frame-Options'), 'DENY')
+        self.assertEqual(resp.headers.get('X-Content-Type-Options'), 'nosniff')
+        self.assertIn('camera=()', resp.headers.get('Permissions-Policy', ''))
+
+        # Spoofed SVG/HTML disguised as .jpg must be rejected
+        svg_payload = io.BytesIO(b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+        bad = self.client.post(
+            '/api/v1/analyze',
+            data={'image': (svg_payload, 'evil.jpg')},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(bad.status_code, 400)
+
+    def test_security_api_rate_limit_and_zero_disk_leak(self):
+        """API /analyze must clean up temp files immediately and enforce rate limits with 429 + Retry-After."""
+        rate_limiter.reset()
+        self.app.config['RATE_LIMIT_ENABLED'] = True
+        self.app.config['RATE_LIMIT_API_PER_MIN'] = 2
+
+        src = os.path.join(TestConfig.UPLOAD_FOLDER, 'rl.jpg')
+        create_dummy_image(src, format='JPEG')
+        raw_bytes = open(src, 'rb').read()
+        os.remove(src)
+
+        for _ in range(2):
+            r = self.client.post(
+                '/api/v1/analyze',
+                data={'image': (io.BytesIO(raw_bytes), 'rl.jpg')},
+                content_type='multipart/form-data',
+            )
+            self.assertEqual(r.status_code, 200)
+
+        # Verify zero leftover files after stateless /api/v1/analyze
+        self.assertEqual(os.listdir(TestConfig.UPLOAD_FOLDER), [])
+
+        # 3rd request within window must be throttled with 429 + Retry-After
+        r3 = self.client.post(
+            '/api/v1/analyze',
+            data={'image': (io.BytesIO(raw_bytes), 'rl.jpg')},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r3.status_code, 429)
+        self.assertIn('Retry-After', r3.headers)
+
+    def test_security_csrf_error_blocks_open_redirect(self):
+        """CSRF error handler must never redirect to an external Referer URL."""
+        class CsrfTestConfig(TestConfig):
+            WTF_CSRF_ENABLED = True
+
+        csrf_app = create_app(CsrfTestConfig)
+        client = csrf_app.test_client()
+        resp = client.post('/', headers={'Referer': 'https://evil.example/phish'})
+        self.assertEqual(resp.status_code, 302)
+        self.assertNotIn('evil.example', resp.location)
 
 
 if __name__ == '__main__':

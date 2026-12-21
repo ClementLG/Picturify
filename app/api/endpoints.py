@@ -6,9 +6,11 @@ from flask import current_app, jsonify, request, send_file
 from app.api import api
 from app.services.exif_manager import ExifManager
 from app.services.image_handler import ImageHandler
+from app.services.rate_limiter import rate_limit
 
 
 @api.route('/analyze', methods=['POST'])
+@rate_limit('api', 'RATE_LIMIT_API_PER_MIN', default_limit=30)
 def analyze():
     ImageHandler.maybe_cleanup()
 
@@ -22,13 +24,18 @@ def analyze():
         return jsonify({'error': 'Invalid file'}), 400
 
     file_path = ImageHandler.get_path(filename)
-    exif_data = ExifManager.get_exif_data(file_path)
-    lat, lon = ExifManager.get_lat_lon(exif_data)
-    image_info = ImageHandler.get_image_info(file_path)
+    try:
+        exif_data = ExifManager.get_exif_data(file_path)
+        lat, lon = ExifManager.get_lat_lon(exif_data)
+        image_info = ImageHandler.get_image_info(file_path)
+        display_name = ImageHandler.get_display_name(filename)
+    finally:
+        # Immediately remove temp file after stateless API analysis to prevent disk exhaustion
+        ImageHandler.delete_file(filename)
 
     return jsonify({
         'filename': filename,
-        'display_name': ImageHandler.get_display_name(filename),
+        'display_name': display_name,
         'image_info': {
             'width': image_info['width'],
             'height': image_info['height'],
@@ -42,6 +49,7 @@ def analyze():
 
 
 @api.route('/purify', methods=['POST'])
+@rate_limit('api', 'RATE_LIMIT_API_PER_MIN', default_limit=30)
 def purify():
     ImageHandler.maybe_cleanup()
 

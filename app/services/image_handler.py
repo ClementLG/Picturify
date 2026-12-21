@@ -108,9 +108,21 @@ class ImageHandler:
                 logger.error(f"Error saving uploaded file: {e}")
                 return None
 
-        # Deep verification using Pillow (detects corrupt or spoofed files)
+        # Deep verification using Pillow (detects corrupt, spoofed, non-raster, or pixel-bomb files)
+        allowed_formats = current_app.config.get(
+            'ALLOWED_IMAGE_FORMATS', {'JPEG', 'PNG', 'WEBP', 'TIFF', 'HEIF'}
+        )
+        max_pixels = current_app.config.get('MAX_IMAGE_PIXELS', 50_000_000)
+
         try:
             with Image.open(file_path) as img:
+                detected_fmt = (img.format or '').upper()
+                if detected_fmt not in allowed_formats:
+                    raise ValueError(f"Disallowed image format: {detected_fmt}")
+                if (img.width * img.height) > max_pixels:
+                    raise ValueError(
+                        f"Image resolution {img.width}x{img.height} exceeds {max_pixels} pixel limit."
+                    )
                 img.verify()
         except Exception as e:
             logger.error(f"Invalid image file (PIL verification failed): {e}")
@@ -248,36 +260,46 @@ class ImageHandler:
 
     @staticmethod
     def enforce_storage_limit():
+        """Evicts oldest stored files when either file count or total disk bytes exceed limits."""
         upload_folder = current_app.config['UPLOAD_FOLDER']
         max_files = current_app.config.get('MAX_STORED_FILES', 100)
+        max_bytes = current_app.config.get('MAX_STORAGE_BYTES', 500 * 1024 * 1024)
 
         if not os.path.exists(upload_folder):
             return
 
         files = []
+        total_bytes = 0
         try:
             with os.scandir(upload_folder) as entries:
                 for entry in entries:
                     if entry.is_file() and not entry.name.startswith('.tmp_'):
                         try:
-                            files.append((entry.stat().st_mtime, entry.path))
+                            st = entry.stat()
+                            files.append((st.st_mtime, st.st_size, entry.path))
+                            total_bytes += st.st_size
                         except OSError:
                             pass
         except OSError as e:
             logger.error(f"Error listing upload folder: {e}")
             return
 
-        if len(files) < max_files:
+        if len(files) < max_files and total_bytes < max_bytes:
             return
 
         files.sort(key=lambda item: item[0])
-        num_to_remove = len(files) - max_files + 1
+        remaining_count = len(files)
 
-        for _, file_path in files[:num_to_remove]:
+        for _, fsize, file_path in files:
+            if remaining_count < max_files and total_bytes < max_bytes:
+                break
             try:
                 os.remove(file_path)
+                remaining_count -= 1
+                total_bytes -= fsize
             except FileNotFoundError:
-                pass
+                remaining_count -= 1
+                total_bytes -= fsize
             except OSError as e:
                 logger.error(f"Error removing old file {file_path}: {e}")
 
