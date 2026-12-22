@@ -615,6 +615,20 @@ class TestRoutes(unittest.TestCase):
                 self.assertIsNone(r_img.headers.get('Content-Encoding'))
                 self.assertLess(len(r_img.data), 15_000)
 
+        # 6. BREACH mitigation: dynamic pages reflecting uploaded EXIF metadata must NOT be gzipped
+        buf = io.BytesIO()
+        Image.new('RGB', (20, 20), (10, 20, 30)).save(buf, format='JPEG')
+        buf.seek(0)
+        up = self.client.post(
+            '/',
+            data={'image': (buf, 'breach_test.jpg')},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(up.status_code, 302)
+        res_page = self.client.get(up.location, headers={'Accept-Encoding': 'gzip'})
+        self.assertEqual(res_page.status_code, 200)
+        self.assertIsNone(res_page.headers.get('Content-Encoding'))
+
     def test_edge_cases_mixed_chunk_batch_empty_custom_tpl_and_keepalive_429(self):
         """Mixed chunked batch skips invalid extension, empty custom batch template refuses wipe, keepalive 429 is JSON."""
         # 1. Mixed chunked batch: 1 unsupported .txt + 1 valid .jpg -> valid photo still completes cleanly

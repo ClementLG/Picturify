@@ -1,4 +1,5 @@
 import gzip
+import threading
 from urllib.parse import urlparse
 
 from flask import Flask, flash, jsonify, redirect, request, url_for
@@ -109,11 +110,13 @@ _COMPRESSIBLE_MIMETYPES = frozenset({
     'text/css',
     'application/javascript',
     'text/javascript',
-    'application/json',
     'image/svg+xml',
 })
+# Only compress public pages without reflected third-party photo metadata (prevents BREACH)
+_COMPRESSIBLE_DYNAMIC_PATHS = frozenset({'/', '/about'})
 _STATIC_GZIP_CACHE = {}
 _STATIC_GZIP_CACHE_MAX = 64
+_STATIC_GZIP_LOCK = threading.Lock()
 
 
 def _register_security_hooks(app):
@@ -134,9 +137,12 @@ def _register_security_hooks(app):
             response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
             response.headers['Pragma'] = 'no-cache'
 
-        # Gzip-compress text/CSS/JS/JSON/SVG responses when supported by client
+        # Gzip-compress public static assets and public landing pages only (avoids BREACH on
+        # authenticated/CSRF pages that reflect untrusted uploaded EXIF/XMP/IPTC metadata)
+        can_compress_path = is_static or request.path in _COMPRESSIBLE_DYNAMIC_PATHS
         if (
-            200 <= response.status_code < 300
+            can_compress_path
+            and 200 <= response.status_code < 300
             and response.status_code != 204
             and 'Content-Encoding' not in response.headers
             and response.mimetype in _COMPRESSIBLE_MIMETYPES
@@ -148,12 +154,14 @@ def _register_security_hooks(app):
             if len(data) >= 500:
                 if is_static:
                     cache_key = (request.path, response.headers.get('ETag') or len(data))
-                    compressed = _STATIC_GZIP_CACHE.get(cache_key)
+                    with _STATIC_GZIP_LOCK:
+                        compressed = _STATIC_GZIP_CACHE.get(cache_key)
                     if compressed is None:
                         compressed = gzip.compress(data, compresslevel=6)
-                        if len(_STATIC_GZIP_CACHE) >= _STATIC_GZIP_CACHE_MAX:
-                            _STATIC_GZIP_CACHE.clear()
-                        _STATIC_GZIP_CACHE[cache_key] = compressed
+                        with _STATIC_GZIP_LOCK:
+                            if len(_STATIC_GZIP_CACHE) >= _STATIC_GZIP_CACHE_MAX:
+                                _STATIC_GZIP_CACHE.clear()
+                            _STATIC_GZIP_CACHE[cache_key] = compressed
                 else:
                     compressed = gzip.compress(data, compresslevel=5)
 

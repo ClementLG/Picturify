@@ -1,5 +1,6 @@
-import io
 import os
+import shutil
+import tempfile
 
 from flask import current_app, jsonify, request, send_file
 
@@ -9,6 +10,7 @@ from app.services.image_handler import ImageHandler
 from app.services.lossless_io import extract_detailed_xmp_iptc
 from app.services.privacy_audit import PrivacyAudit
 from app.services.rate_limiter import rate_limit
+from app.services.storage_manager import StorageManager
 
 
 @api.route('/health', methods=['GET'])
@@ -23,6 +25,9 @@ def analyze():
 
     if 'image' not in request.files:
         return jsonify({'error': 'No image provided'}), 400
+
+    if not StorageManager.ensure_capacity(incoming_files=1):
+        return jsonify({'error': 'Server storage is temporarily busy. Please retry shortly.'}), 503
 
     file = request.files['image']
     filename = ImageHandler.save_image(file)
@@ -68,6 +73,9 @@ def purify():
     if 'image' not in request.files:
         return jsonify({'error': 'No image provided'}), 400
 
+    if not StorageManager.ensure_capacity(incoming_files=1):
+        return jsonify({'error': 'Server storage is temporarily busy. Please retry shortly.'}), 503
+
     file = request.files['image']
     filename = ImageHandler.save_image(file)
 
@@ -93,9 +101,15 @@ def purify():
         purified_filename = os.path.basename(purified_path)
         download_name = ImageHandler.get_display_name(purified_filename, keep_stage_prefix=True)
 
+        # Cap RAM usage at 10 MB per concurrent API request; spill larger files safely to a temp file
+        payload = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode='w+b')
         with open(purified_path, 'rb') as f:
-            payload = io.BytesIO(f.read())
+            shutil.copyfileobj(f, payload, length=64 * 1024)
         payload.seek(0)
+    except Exception:
+        if 'payload' in locals():
+            payload.close()
+        raise
     finally:
         ImageHandler.delete_file(filename)
         if os.path.exists(purified_path):

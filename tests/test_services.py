@@ -759,6 +759,32 @@ class TestServices(unittest.TestCase):
         # 32 hex + '_' + <=64 stem + '.jpg' = <= 101 chars
         self.assertLessEqual(len(stored), 105)
 
+    def test_security_deep_xmp_xml_no_recursion_error_and_webp_chunk_cap(self):
+        """Deeply nested XMP must not raise RecursionError, and crafted WebP chunk floods must be rejected."""
+        import struct
+        from app.services.lossless_io import (
+            XMP_HEADER,
+            _strip_webp_chunks_bytes,
+            clean_xmp_payload_for_tags,
+        )
+
+        # 1. 1200-level nested XMP packet (would trigger RecursionError in recursive walk)
+        depth = 1200
+        deep_xml = ('<a>' * depth) + '<x:CreatorTool xmlns:x="http://ns.adobe.com/xap/1.0/">Evil</x:CreatorTool>' + ('</a>' * depth)
+        payload = XMP_HEADER + deep_xml.encode('utf-8')
+        cleaned = clean_xmp_payload_for_tags(payload, ['Software'])
+        # Must either cleanly strip CreatorTool or safely drop the packet, without RecursionError
+        if cleaned is not None:
+            self.assertNotIn(b'Evil', cleaned)
+
+        # 2. Crafted WebP with 600 empty dummy chunks must be rejected cleanly
+        body = bytearray(b'WEBP')
+        for _ in range(600):
+            body.extend(b'DUMY' + struct.pack('<I', 0))
+        crafted_webp = b'RIFF' + struct.pack('<I', len(body)) + bytes(body)
+        with self.assertRaises(ValueError):
+            _strip_webp_chunks_bytes(crafted_webp, drop_exif=True, drop_xmp=True)
+
 
 if __name__ == '__main__':
     unittest.main()

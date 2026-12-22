@@ -267,8 +267,18 @@ def clean_xmp_payload_for_tags(xmp_payload, tag_names):
             return True
         return False
 
-    def walk(elem):
-        nonlocal changed
+    # Iterative traversal with depth & node bounds (immune to RecursionError on deeply nested XML)
+    stack = [(root, 0)]
+    visited = 0
+    max_nodes = 10_000
+    max_depth = 64
+    while stack:
+        elem, depth = stack.pop()
+        visited += 1
+        if visited > max_nodes or depth > max_depth:
+            # Crafted/abusive XMP packet: safest action is to drop it rather than leak stale tags
+            return None
+
         for attr_key in list(elem.attrib.keys()):
             if should_remove(_xml_local_name(attr_key)):
                 del elem.attrib[attr_key]
@@ -279,14 +289,15 @@ def clean_xmp_payload_for_tags(xmp_payload, tag_names):
                 elem.remove(child)
                 changed = True
             else:
-                walk(child)
-
-    walk(root)
+                stack.append((child, depth + 1))
 
     if not changed:
         return xmp_payload
 
-    serialized = ET.tostring(root, encoding='unicode')
+    try:
+        serialized = ET.tostring(root, encoding='unicode')
+    except RecursionError:
+        return None
     packet = (
         '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
         f'{serialized}\n'
@@ -627,11 +638,12 @@ def _parse_xmp_xml_details(xml_text):
 def _read_webp_xmp_chunk(source_path):
     """Reads the XMP chunk directly from a WebP RIFF container without loading pixel data."""
     try:
+        file_size = os.path.getsize(source_path)
         with open(source_path, 'rb') as f:
             header = f.read(12)
             if len(header) < 12 or header[0:4] != b'RIFF' or header[8:12] != b'WEBP':
                 return None
-            while True:
+            for _ in range(512):
                 ch = f.read(8)
                 if len(ch) < 8:
                     break
@@ -640,6 +652,8 @@ def _read_webp_xmp_chunk(source_path):
                 if fourcc == b'XMP ' and 0 < size <= 256 * 1024:
                     return f.read(size)
                 skip = size + (size & 1)
+                if f.tell() + skip > file_size:
+                    break
                 f.seek(skip, os.SEEK_CUR)
     except OSError:
         return None
@@ -649,16 +663,19 @@ def _read_webp_xmp_chunk(source_path):
 def _read_png_xmp_chunk(source_path):
     """Reads an Adobe XMP iTXt chunk directly from a PNG without loading IDAT pixels."""
     try:
+        file_size = os.path.getsize(source_path)
         with open(source_path, 'rb') as f:
             sig = f.read(8)
             if sig != PNG_SIGNATURE:
                 return None
-            while True:
+            for _ in range(2048):
                 ch = f.read(8)
                 if len(ch) < 8:
                     break
                 length = struct.unpack('>I', ch[0:4])[0]
                 ctype = ch[4:8]
+                if f.tell() + length + 4 > file_size:
+                    break
                 if ctype == b'iTXt' and 0 < length <= 256 * 1024:
                     payload = f.read(length)
                     f.seek(4, os.SEEK_CUR)  # skip CRC
@@ -885,7 +902,11 @@ def _strip_webp_chunks_bytes(raw, drop_exif=False, drop_xmp=False):
     chunks = []
     pos = 12
     n = len(raw)
+    chunk_count = 0
     while pos + 8 <= n:
+        chunk_count += 1
+        if chunk_count > 512:
+            raise ValueError("WebP container exceeds maximum allowed chunk count.")
         fourcc = raw[pos:pos + 4]
         size = struct.unpack('<I', raw[pos + 4:pos + 8])[0]
         data_start = pos + 8

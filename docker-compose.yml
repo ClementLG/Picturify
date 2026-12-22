@@ -7,3 +7,7 @@ services:
     #  - .:/app
     environment:
       - FLASK_ENV=production
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

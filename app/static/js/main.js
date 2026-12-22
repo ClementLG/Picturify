@@ -368,25 +368,41 @@ document.addEventListener('DOMContentLoaded', () => {
             const fieldDiv = document.createElement('div');
             fieldDiv.className = 'field has-addons mb-2';
 
-            fieldDiv.innerHTML = `
-                <div class="control">
-                    <input class="input is-small tag-key" type="text" list="tag-suggestions" placeholder="Tag Name (e.g. Model)">
-                </div>
-                <div class="control is-expanded">
-                    <input class="input is-small tag-value" type="text" placeholder="Value">
-                </div>
-                <div class="control">
-                    <button class="button is-small is-danger is-outlined delete-row" type="button" aria-label="Remove field">
-                        <i class="fas fa-times"></i>
-                    </button>
-                </div>
-            `;
+            const keyCtrl = document.createElement('div');
+            keyCtrl.className = 'control';
+            const keyInput = document.createElement('input');
+            keyInput.className = 'input is-small tag-key';
+            keyInput.type = 'text';
+            keyInput.setAttribute('list', 'tag-suggestions');
+            keyInput.placeholder = 'Tag Name (e.g. Model)';
+            keyInput.setAttribute('aria-label', 'EXIF tag name');
+            keyCtrl.appendChild(keyInput);
 
+            const valCtrl = document.createElement('div');
+            valCtrl.className = 'control is-expanded';
+            const valueInput = document.createElement('input');
+            valueInput.className = 'input is-small tag-value';
+            valueInput.type = 'text';
+            valueInput.placeholder = 'Value';
+            valueInput.setAttribute('aria-label', 'EXIF tag value');
+            valCtrl.appendChild(valueInput);
+
+            const delCtrl = document.createElement('div');
+            delCtrl.className = 'control';
+            const deleteBtn = document.createElement('button');
+            deleteBtn.className = 'button is-small is-danger is-outlined delete-row';
+            deleteBtn.type = 'button';
+            deleteBtn.setAttribute('aria-label', 'Remove field');
+            const delIcon = document.createElement('i');
+            delIcon.className = 'fas fa-times';
+            delIcon.setAttribute('aria-hidden', 'true');
+            deleteBtn.appendChild(delIcon);
+            delCtrl.appendChild(deleteBtn);
+
+            fieldDiv.appendChild(keyCtrl);
+            fieldDiv.appendChild(valCtrl);
+            fieldDiv.appendChild(delCtrl);
             container.appendChild(fieldDiv);
-
-            const keyInput = fieldDiv.querySelector('.tag-key');
-            const valueInput = fieldDiv.querySelector('.tag-value');
-            const deleteBtn = fieldDiv.querySelector('.delete-row');
 
             const updateName = () => {
                 const key = keyInput.value.trim();

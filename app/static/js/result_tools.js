@@ -6,27 +6,38 @@
  */
 (function () {
     const STORAGE_KEY = 'picturify_custom_templates_v1';
+    const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+    const MAX_CUSTOM_TEMPLATES = 50;
+    const MAX_IMPORT_JSON_BYTES = 256 * 1024;
+
+    function isSafeTemplateName(name) {
+        return typeof name === 'string' && name.trim().length > 0 && !FORBIDDEN_KEYS.has(name.trim());
+    }
 
     function loadCustomTemplates() {
         try {
             const raw = localStorage.getItem(STORAGE_KEY);
-            if (!raw) return {};
+            if (!raw) return Object.create(null);
             const parsed = JSON.parse(raw);
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-            const clean = {};
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return Object.create(null);
+            const clean = Object.create(null);
+            let count = 0;
             for (const [name, tags] of Object.entries(parsed)) {
-                if (typeof name === 'string' && name.trim() && Array.isArray(tags)) {
+                if (count >= MAX_CUSTOM_TEMPLATES) break;
+                const trimmed = typeof name === 'string' ? name.trim().slice(0, 40) : '';
+                if (isSafeTemplateName(trimmed) && Array.isArray(tags)) {
                     const validTags = tags
                         .filter(t => typeof t === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(t.trim()))
                         .map(t => t.trim());
                     if (validTags.length > 0) {
-                        clean[name.trim().slice(0, 40)] = Array.from(new Set(validTags)).slice(0, 200);
+                        clean[trimmed] = Array.from(new Set(validTags)).slice(0, 200);
+                        count++;
                     }
                 }
             }
             return clean;
         } catch (_e) {
-            return {};
+            return Object.create(null);
         }
     }
 
@@ -213,8 +224,8 @@
             if (saveBtn && nameField) {
                 saveBtn.addEventListener('click', () => {
                     const name = nameField.value.trim().slice(0, 40);
-                    if (!name) {
-                        showFeedback('Please enter a template name.', true);
+                    if (!isSafeTemplateName(name)) {
+                        showFeedback('Please enter a valid template name.', true);
                         return;
                     }
                     const selected = [];
@@ -272,6 +283,11 @@
                 importInput.addEventListener('change', async () => {
                     const file = importInput.files && importInput.files[0];
                     if (!file) return;
+                    if (file.size > MAX_IMPORT_JSON_BYTES) {
+                        showFeedback('Import failed: JSON file exceeds 256 KB limit.', true);
+                        importInput.value = '';
+                        return;
+                    }
                     try {
                         const text = await file.text();
                         const parsed = JSON.parse(text);
@@ -284,12 +300,14 @@
                         const existing = loadCustomTemplates();
                         let importedCount = 0;
                         for (const [k, v] of Object.entries(source)) {
-                            if (typeof k === 'string' && k.trim() && Array.isArray(v)) {
+                            if (Object.keys(existing).length >= MAX_CUSTOM_TEMPLATES) break;
+                            const cleanName = typeof k === 'string' ? k.trim().slice(0, 40) : '';
+                            if (isSafeTemplateName(cleanName) && Array.isArray(v)) {
                                 const validTags = v
                                     .filter(t => typeof t === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(t.trim()))
                                     .map(t => t.trim());
                                 if (validTags.length > 0) {
-                                    existing[k.trim().slice(0, 40)] = Array.from(new Set(validTags)).slice(0, 200);
+                                    existing[cleanName] = Array.from(new Set(validTags)).slice(0, 200);
                                     importedCount++;
                                 }
                             }

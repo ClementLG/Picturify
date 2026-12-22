@@ -112,7 +112,8 @@ class Config:
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = 'Lax'
     PERMANENT_SESSION_LIFETIME = _get_int_env('SESSION_LIFETIME_SECONDS', 7200, min_val=300)
-    PROXY_FIX_COUNT = _get_int_env('PROXY_FIX_COUNT', 1, min_val=0, max_val=5)
+    # Fail-closed: only trust X-Forwarded-* headers when explicitly configured behind a reverse proxy
+    PROXY_FIX_COUNT = _get_int_env('PROXY_FIX_COUNT', 0, min_val=0, max_val=5)
 
     # --- Private Upload Storage ---
     UPLOAD_FOLDER = os.environ.get('UPLOAD_FOLDER') or os.path.join(INSTANCE_DIR, 'uploads')
