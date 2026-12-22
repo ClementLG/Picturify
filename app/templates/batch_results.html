@@ -1,27 +1,30 @@
 {% extends "base.html" %}
 
+{% block head %}
+<script src="{{ url_for('static', filename='js/result_tools.js') }}" defer></script>
+{% endblock %}
+
 {% block content %}
 <div class="container fade-in-up">
     <!-- Header -->
-    <div class="level mb-5">
+    <div class="level is-mobile mb-4">
         <div class="level-left">
-            <a href="{{ url_for('main.index') }}" class="button is-white has-text-grey">
+            <a href="{{ url_for('main.index') }}" class="button is-white is-small">
                 <span class="icon"><i class="fas fa-plus"></i></span>
-                <span>Add Images</span>
+                <span>Add Photos</span>
             </a>
         </div>
         <div class="level-right">
-            <form action="{{ url_for('main.clear_batch') }}" method="POST" class="mr-2">
+            <form action="{{ url_for('main.clear_batch') }}" method="POST" class="mr-2" id="clear-batch-form">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                <button type="submit" class="button is-danger is-light"
-                    onclick="return confirm('Are you sure you want to delete all files?');">
+                <button type="submit" class="button is-danger is-light is-small">
                     <span class="icon"><i class="fas fa-trash-alt"></i></span>
                     <span>Start Over</span>
                 </button>
             </form>
-            <form action="{{ url_for('main.download_batch') }}" method="POST" onsubmit="showDownloadModal()">
+            <form action="{{ url_for('main.download_batch') }}" method="POST" id="download-batch-form">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                <button type="submit" class="button is-primary">
+                <button type="submit" class="button is-primary is-small">
                     <span class="icon"><i class="fas fa-file-archive"></i></span>
                     <span>Download All (ZIP)</span>
                 </button>
@@ -29,71 +32,108 @@
         </div>
     </div>
 
-    <!-- Global Actions Bar -->
-    <div class="notification is-light has-text-centered mb-5 shadow-sm">
-        <p class="heading mb-3">Apply to All Images</p>
-        <div class="buttons is-centered">
-            <!-- Purify All -->
-            <form action="{{ url_for('main.batch_action') }}" method="POST" style="margin-right:0.5rem;">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                <input type="hidden" name="action" value="purify">
-                <button type="submit" class="button is-danger is-light is-small">
-                    <span class="icon"><i class="fas fa-soap"></i></span>
-                    <span>Purify All</span>
-                </button>
-            </form>
+    <!-- Global Batch Toolbar Card -->
+    <div class="card mb-5">
+        <div class="card-content py-4 px-4">
+            <div class="level is-mobile mb-3">
+                <div class="level-left">
+                    <h1 class="has-text-weight-bold is-size-6 mb-0">
+                        <span class="icon has-text-primary mr-1" aria-hidden="true"><i class="fas fa-layer-group"></i></span>
+                        Batch Actions
+                        <span class="tag is-primary is-light is-rounded ml-2 tabular-nums">{{ batch_items|length }} photo{{ 's' if batch_items|length != 1 else '' }}</span>
+                    </h1>
+                </div>
+                <div class="level-right">
+                    <div class="select is-small">
+                        <select id="batch-quality" aria-label="Batch output quality">
+                            <option value="100" selected>Lossless / Original (100%)</option>
+                            <option value="90">High (90%) — Web</option>
+                            <option value="80">Medium (80%) — Balanced</option>
+                            <option value="60">Low (60%) — Compact</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
 
-            <!-- Template Actions -->
-            {% for t in template_list %}
-            <form action="{{ url_for('main.batch_action') }}" method="POST" style="margin-right:0.5rem;">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                <input type="hidden" name="action" value="template_{{ t }}">
-                <button type="submit" class="button is-info is-light is-small">
-                    <span class="icon"><i class="fas fa-magic"></i></span>
-                    <span>{{ t|capitalize }} Mode</span>
-                </button>
-            </form>
-            {% endfor %}
+            <div class="is-flex is-flex-wrap-wrap is-align-items-center" style="gap: 0.5rem;">
+                <!-- Purify All -->
+                <form action="{{ url_for('main.batch_action') }}" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="action" value="purify">
+                    <input type="hidden" name="quality" class="batch-quality-input" value="100">
+                    <button type="submit" class="button is-danger is-light is-small">
+                        <span class="icon"><i class="fas fa-soap"></i></span>
+                        <span>Purify All</span>
+                    </button>
+                </form>
+
+                <!-- Fuzz GPS All -->
+                <form action="{{ url_for('main.batch_action') }}" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="action" value="fuzz_gps">
+                    <input type="hidden" name="radius_km" value="5">
+                    <input type="hidden" name="quality" class="batch-quality-input" value="100">
+                    <button type="submit" class="button is-warning is-light is-small">
+                        <span class="icon"><i class="fas fa-random"></i></span>
+                        <span>Fuzz GPS (~5 km)</span>
+                    </button>
+                </form>
+
+                <!-- Built-in Templates -->
+                {% for t in template_list %}
+                <form action="{{ url_for('main.batch_action') }}" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="action" value="template_{{ t }}">
+                    <input type="hidden" name="quality" class="batch-quality-input" value="100">
+                    <button type="submit" class="button is-info is-light is-small">
+                        <span class="icon"><i class="fas fa-magic"></i></span>
+                        <span>{{ t|capitalize }} Mode</span>
+                    </button>
+                </form>
+                {% endfor %}
+
+                <!-- Saved Custom Templates (hydrated from localStorage) -->
+                <div id="batch-custom-templates" class="is-flex is-flex-wrap-wrap" style="gap: 0.5rem;"></div>
+            </div>
         </div>
     </div>
 
-    <!-- Grid View -->
+    <!-- Photo Grid -->
     <div class="columns is-multiline is-variable is-4">
-        {% for filename in filenames %}
+        {% for item in batch_items %}
         <div class="column is-6-tablet is-4-desktop is-3-widescreen">
-            <div class="card h-100 shadow-sm hover-elevate">
-                <div class="card-image" style="position: relative;">
-                    <figure class="image is-4by3">
-                        <a href="{{ url_for('main.result', filename=filename) }}">
-                            <img src="{{ url_for('static', filename='uploads/' + filename) }}" alt="Image"
-                                style="object-fit: cover; border-radius: 0.25rem 0.25rem 0 0;">
+            <div class="card hover-elevate" style="overflow: hidden;">
+                <div class="card-image" style="position: relative; overflow: hidden;">
+                    <figure class="image is-4by3" style="background: var(--preview-bg);">
+                        <a href="{{ url_for('main.result', filename=item.filename) }}">
+                            <img src="{{ url_for('main.preview', filename=item.filename) }}?v={{ item.mtime }}"
+                                alt="{{ item.display_name }}" class="batch-thumb"
+                                style="object-fit: cover;">
                         </a>
                     </figure>
-                    <form action="{{ url_for('main.delete_batch_file', filename=filename) }}" method="POST"
+                    <form action="{{ url_for('main.delete_batch_file', filename=item.filename) }}" method="POST"
                         class="delete-btn-form">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <button type="submit" class="delete is-medium has-background-danger"
+                            aria-label="Remove {{ item.display_name }} from batch"
                             title="Remove from batch"></button>
                     </form>
                 </div>
                 <div class="card-content p-3">
-                    <div class="media mb-2">
-                        <div class="media-content" style="overflow: hidden;">
-                            <p class="title is-6 is-ellipsis" title="{{ filename }}">{{ filename }}</p>
-                            <p class="subtitle is-7 has-text-grey">
-                                {% if filename.startswith('optimized_') %}
-                                <span class="tag is-info is-light is-rounded">Optimized</span>
-                                {% elif filename.startswith('purified_') %}
-                                <span class="tag is-success is-light is-rounded">Purified</span>
-                                {% else %}
-                                <span class="tag is-light is-rounded">Original</span>
-                                {% endif %}
-                            </p>
-                        </div>
+                    <p class="has-text-weight-semibold is-size-7 is-ellipsis mb-2" title="{{ item.display_name }}">
+                        {{ item.display_name }}
+                    </p>
+                    <div class="tags mb-3 tabular-nums">
+                        <span class="tag {{ item.stage_class }} is-light is-rounded">{{ item.stage_label }}</span>
+                        <span class="tag is-light is-rounded">{{ item.size_human }}</span>
+                        {% if item.format %}
+                        <span class="tag is-light is-rounded">{{ item.format }}</span>
+                        {% endif %}
                     </div>
-                    <a href="{{ url_for('main.result', filename=filename) }}"
-                        class="button is-small is-fullwidth is-white border-dashed">
-                        <span>Edit / View</span>
+                    <a href="{{ url_for('main.result', filename=item.filename) }}"
+                        class="button is-small is-fullwidth is-white">
+                        <span class="icon is-small"><i class="fas fa-sliders-h"></i></span>
+                        <span>Inspect &amp; Edit</span>
                     </a>
                 </div>
             </div>
@@ -103,28 +143,13 @@
 </div>
 
 <style>
-    .is-ellipsis {
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-
-    .hover-elevate {
-        transition: transform 0.2s, box-shadow 0.2s;
-    }
-
-    .hover-elevate:hover {
-        transform: translateY(-3px);
-        box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
-    }
-
     .delete-btn-form {
         position: absolute;
         top: 0.5rem;
         right: 0.5rem;
         z-index: 10;
         opacity: 0;
-        transition: opacity 0.2s;
+        transition: opacity 0.2s ease;
     }
 
     .card:hover .delete-btn-form {
@@ -134,37 +159,86 @@
 
 <!-- Download Cleanup Modal -->
 <div class="modal" id="downloadModal">
-    <div class="modal-background"></div>
+    <div class="modal-background close-batch-modal"></div>
     <div class="modal-card">
         <header class="modal-card-head">
-            <p class="modal-card-title">Download Started</p>
-            <button class="delete" aria-label="close" onclick="closeDownloadModal()"></button>
+            <p class="modal-card-title is-size-5">Download Started</p>
+            <button type="button" class="delete close-batch-modal" aria-label="close"></button>
         </header>
         <section class="modal-card-body">
-            <p>Your download has started. Do you want to end your session and delete these files from the server?</p>
-            <p class="help is-danger">This will permanently remove the files from the server.</p>
+            <p class="mb-2">Your ZIP archive download has started.</p>
+            <p class="is-size-7 has-text-grey">Do you want to end your session and immediately delete these photos from the server?</p>
         </section>
         <footer class="modal-card-foot">
-            <form action="{{ url_for('main.clear_batch') }}" method="POST">
+            <form action="{{ url_for('main.clear_batch') }}" method="POST" style="margin-right: 0.5rem;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                <button type="submit" class="button is-danger">Yes, End Session</button>
+                <button type="submit" class="button is-danger is-small">Yes, Delete All</button>
             </form>
-            <button class="button" onclick="closeDownloadModal()">No, Keep Files</button>
+            <button type="button" class="button is-small close-batch-modal">Keep Editing</button>
         </footer>
     </div>
 </div>
 
-<script>
-    function showDownloadModal() {
-        // Show modal after a short delay to allow form submit to register
-        setTimeout(() => {
-            document.getElementById('downloadModal').classList.add('is-active');
-        }, 500);
-        return true; // allow submission
-    }
+<script nonce="{{ csp_nonce() }}">
+    document.addEventListener('DOMContentLoaded', () => {
+        const modal = document.getElementById('downloadModal');
+        const closeModal = () => {
+            if (modal) modal.classList.remove('is-active');
+        };
 
-    function closeDownloadModal() {
-        document.getElementById('downloadModal').classList.remove('is-active');
-    }
+        document.querySelectorAll('.close-batch-modal').forEach(el => {
+            el.addEventListener('click', closeModal);
+        });
+
+        const clearForm = document.getElementById('clear-batch-form');
+        if (clearForm) {
+            clearForm.addEventListener('submit', (e) => {
+                if (!confirm('Are you sure you want to delete all files in this batch?')) {
+                    e.preventDefault();
+                }
+            });
+        }
+
+        const downloadForm = document.getElementById('download-batch-form');
+        if (downloadForm) {
+            downloadForm.addEventListener('submit', () => {
+                setTimeout(() => {
+                    if (modal) modal.classList.add('is-active');
+                }, 500);
+            });
+        }
+
+        const batchQuality = document.getElementById('batch-quality');
+        if (batchQuality) {
+            const sync = () => {
+                document.querySelectorAll('.batch-quality-input').forEach(input => {
+                    input.value = batchQuality.value;
+                });
+            };
+            batchQuality.addEventListener('change', sync);
+            sync();
+        }
+
+        // Activity-aware keepalive while user is interacting with their batch
+        const csrfInput = document.querySelector('input[name="csrf_token"]');
+        const csrfToken = csrfInput ? csrfInput.value : '';
+        let lastActivity = Date.now();
+        const markActive = () => { lastActivity = Date.now(); };
+        ['pointerdown', 'keydown', 'scroll'].forEach(evt => {
+            window.addEventListener(evt, markActive, { passive: true });
+        });
+        setInterval(() => {
+            if (document.visibilityState !== 'visible') return;
+            if (Date.now() - lastActivity > 180000) return;
+            fetch('/session/keepalive', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': csrfToken,
+                },
+                body: JSON.stringify({ batch: true }),
+            }).catch(() => {});
+        }, 120000);
+    });
 </script>
 {% endblock %}

@@ -60,16 +60,18 @@ def run_tests_and_generate_report(start_dir='tests', file_pattern='test_*.py', o
     
     # Use a string buffer to suppress standard text output if desired, or just let it print to stderr
     # Here we let it print to stderr for immediate feedback while also collecting data
+    start_time = time.perf_counter()
     runner = JSONTestRunner(verbosity=2)
     result = runner.run(suite)
-    
+    elapsed = round(time.perf_counter() - start_time, 3)
+
     report = {
         'summary': {
             'total': result.testsRun,
             'passed': result.testsRun - len(result.failures) - len(result.errors),
             'failed': len(result.failures),
             'errors': len(result.errors),
-            'duration': 'N/A' 
+            'duration': f"{elapsed}s",
         },
         'results': result.results
     }

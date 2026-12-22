@@ -4,26 +4,43 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Picturify - Purify Your Images</title>
-    <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='img/logo.svg') }}">
-    <!-- Google Fonts: Inter -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;800&display=swap" rel="stylesheet">
+    <meta name="description" content="Picturify — Inspect, edit, fuzz GPS, watermark, and losslessly strip EXIF, XMP, and IPTC metadata from your photos with complete privacy.">
+    <title>Picturify — Lossless Photo Metadata &amp; Privacy</title>
+    <link rel="icon" type="image/png" href="{{ url_for('static', filename='img/favicon.png') }}">
+    <link rel="preload" href="{{ url_for('static', filename='vendor/fonts/inter-latin-400.woff2') }}" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="{{ url_for('static', filename='vendor/fonts/inter-latin-800.woff2') }}" as="font" type="font/woff2" crossorigin>
+    <!-- Apply saved or system theme early to prevent FOUC -->
+    <script nonce="{{ csp_nonce() }}">
+        (function () {
+            const saved = localStorage.getItem('theme');
+            if (saved === 'dark' || (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+                document.documentElement.setAttribute('data-theme', 'dark');
+            }
+        })();
+    </script>
 
-    <!-- Bulma & Icons -->
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bulma@0.9.4/css/bulma.min.css">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-
-    <!-- Custom CSS -->
-    <!-- Custom CSS -->
+    <!-- Self-hosted Fonts, Bulma & Icons (zero external CDN tracking) -->
+    <link rel="stylesheet" href="{{ url_for('static', filename='vendor/fonts/inter.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='vendor/bulma/bulma.min.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/custom.css') }}">
+    <link rel="preload" href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" as="style">
+    <link rel="stylesheet" href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" media="print" id="fa-stylesheet">
+    <noscript><link rel="stylesheet" href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}"></noscript>
+    <script nonce="{{ csp_nonce() }}">
+        (function () {
+            const fa = document.getElementById('fa-stylesheet');
+            if (!fa) return;
+            const activate = () => { fa.media = 'all'; };
+            if (fa.sheet) {
+                activate();
+            } else {
+                fa.addEventListener('load', activate, { once: true });
+                document.addEventListener('DOMContentLoaded', activate, { once: true });
+            }
+        })();
+    </script>
 
-    <!-- Leaflet Map -->
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
-    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+    {% block head %}{% endblock %}
 </head>
 
 <body style="display: flex; flex-direction: column; min-height: 100vh; overflow-y: auto;">
@@ -32,30 +49,37 @@
         <div class="container">
             <div class="navbar-brand">
                 <a class="navbar-item brand-text" href="{{ url_for('main.index') }}">
-                    <img src="{{ url_for('static', filename='img/logo.svg') }}" alt="Picturify Logo"
-                        style="max-height: 2.5rem; width: auto; margin-right: 0.5rem;">
+                    <picture style="display: inline-flex; align-items: center;">
+                        <source srcset="{{ url_for('static', filename='img/logo.webp') }}" type="image/webp">
+                        <img src="{{ url_for('static', filename='img/logo.png') }}" alt="Picturify Logo"
+                            width="43" height="34" decoding="async"
+                            style="height: 34px; width: 43px; max-height: none; margin-right: 0.5rem;">
+                    </picture>
                     Picturify
                 </a>
 
-                <a role="button" class="navbar-burger" aria-label="menu" aria-expanded="false"
-                    data-target="navbarBasicExample">
+                <button type="button" class="navbar-burger" aria-label="Toggle navigation menu" aria-expanded="false"
+                    data-target="navbarBasicExample" style="background: transparent; border: none;">
                     <span aria-hidden="true"></span>
                     <span aria-hidden="true"></span>
                     <span aria-hidden="true"></span>
-                </a>
+                </button>
             </div>
 
             <div id="navbarBasicExample" class="navbar-menu">
-                <div class="navbar-end">
-                    <a class="navbar-item" id="theme-toggle" title="Toggle Dark/Light Mode">
-                        <span class="icon" style="color: var(--text-color);">
+                <div class="navbar-end is-align-items-center">
+                    <button type="button" class="navbar-item navbar-pill-btn theme-toggle-btn" id="theme-toggle"
+                        aria-label="Toggle dark or light mode" title="Toggle Dark/Light Mode">
+                        <span class="icon" aria-hidden="true">
                             <i class="fas fa-moon" id="theme-icon"></i>
                         </span>
+                    </button>
+                    <a href="{{ url_for('main.about') }}" class="navbar-item navbar-pill-btn" title="About & Privacy">
+                        <span class="icon has-text-info"><i class="fas fa-info-circle"></i></span>
+                        <span>About</span>
                     </a>
-                    <a href="{{ url_for('main.about') }}" class="navbar-item" title="About & Disclaimer">
-                        <span class="icon" style="color: var(--info);"><i class="fas fa-info-circle"></i></span>
-                    </a>
-                    <a href="https://github.com/ClementLG/Picturify" target="_blank" class="navbar-item">
+                    <a href="https://github.com/ClementLG/Picturify" target="_blank" rel="noopener noreferrer"
+                        class="navbar-item navbar-pill-btn">
                         <span class="icon"><i class="fab fa-github"></i></span>
                         <span>Source</span>
                     </a>
@@ -65,49 +89,50 @@
     </nav>
 
     <!-- Spacer for fixed navbar -->
-    <div style="height: 3.5rem;"></div>
+    <div style="height: 3.75rem;"></div>
 
-    <section class="section" style="flex: 1; display: flex; flex-direction: column; justify-content: center;">
-        <div class="container" style="width: 100%;">
-            {% with messages = get_flashed_messages() %}
-            {% if messages %}
-            <div class="columns is-centered">
-                <div class="column is-half">
-                    {% for message in messages %}
-                    <div class="notification is-warning is-light shadow-sm fade-in-up">
-                        <button class="delete"></button>
-                        <span class="icon mr-2"><i class="fas fa-exclamation-triangle"></i></span>
-                        {{ message }}
+    <main style="flex: 1; display: flex; flex-direction: column;">
+        <section class="section" style="flex: 1; display: flex; flex-direction: column; justify-content: center;">
+            <div class="container" style="width: 100%;">
+                {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                <div class="columns is-centered mb-4">
+                    <div class="column is-8-tablet is-6-desktop">
+                        {% for category, message in messages %}
+                        {% set notif_class = 'is-success' if category == 'success' else ('is-danger' if category == 'danger' else ('is-info' if category == 'info' else 'is-warning')) %}
+                        {% set notif_icon = 'fa-check-circle' if category == 'success' else ('fa-exclamation-circle' if category == 'danger' else ('fa-info-circle' if category == 'info' else 'fa-exclamation-triangle')) %}
+                        <div class="notification {{ notif_class }} is-light fade-in-up py-3 px-4 mb-2">
+                            <button type="button" class="delete" aria-label="Dismiss notification"></button>
+                            <span class="icon mr-2" aria-hidden="true"><i class="fas {{ notif_icon }}"></i></span>
+                            {{ message }}
+                        </div>
+                        {% endfor %}
                     </div>
-                    {% endfor %}
                 </div>
+                {% endif %}
+                {% endwith %}
+
+                {% block content %}{% endblock %}
             </div>
-            {% endif %}
-            {% endwith %}
+        </section>
+    </main>
 
-            {% block content %}{% endblock %}
-        </div>
-    </section>
-
-    <footer class="footer mt-auto" style="background: transparent; padding: 2rem 1.5rem;">
-        <div class="content has-text-centered has-text-grey-light">
+    <footer class="footer mt-auto" style="background: transparent; padding: 1.5rem;">
+        <div class="content has-text-centered is-size-7 has-text-grey">
             <p>
-                <strong>Picturify</strong> &copy; 2025. Designed with <span style="color: #ec4899;">&hearts;</span>
+                <strong>Picturify</strong> &copy; 2026 &bull; Built for photographers with <span style="color: #be185d;">&hearts;</span>
             </p>
         </div>
     </footer>
 
-    <script src="{{ url_for('static', filename='js/main.js') }}"></script>
-    <script>
+    <script src="{{ url_for('static', filename='js/main.js') }}" defer></script>
+    <script nonce="{{ csp_nonce() }}">
         document.addEventListener('DOMContentLoaded', () => {
             const toggle = document.getElementById('theme-toggle');
             const icon = document.getElementById('theme-icon');
             const html = document.documentElement;
 
-            // Check local storage
-            const currentTheme = localStorage.getItem('theme');
-            if (currentTheme === 'dark') {
-                html.setAttribute('data-theme', 'dark');
+            if (html.getAttribute('data-theme') === 'dark') {
                 icon.classList.replace('fa-moon', 'fa-sun');
             }
 
