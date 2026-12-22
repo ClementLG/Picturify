@@ -1,5 +1,6 @@
 import io
 import logging
+import math
 import re
 
 from flask import current_app, has_app_context
@@ -70,6 +71,8 @@ def _parse_scale(scale):
         return _SCALE_PRESETS[scale.lower()]
     try:
         val = float(scale)
+        if not math.isfinite(val):
+            return _SCALE_PRESETS['medium']
         return max(0.015, min(0.20, val))
     except (TypeError, ValueError):
         return _SCALE_PRESETS['medium']
@@ -91,6 +94,9 @@ def _prepare_watermark_exif(raw_exif, reset_orientation=False):
         return _safe_piexif_dump(exif_dict)
     except Exception as e:
         logger.debug(f"Could not clean EXIF for watermarked image: {e}")
+        # Never re-inject a stale Orientation tag onto already-transposed pixels
+        if reset_orientation:
+            return None
     return raw_exif
 
 
@@ -252,10 +258,10 @@ class WatermarkManager:
             position = 'bottom-right'
 
         try:
-            opacity = float(opacity)
+            op = float(opacity)
+            opacity = max(0.05, min(1.0, op)) if math.isfinite(op) else 0.5
         except (TypeError, ValueError):
             opacity = 0.5
-        opacity = max(0.05, min(1.0, opacity))
 
         rgb = _parse_hex_color(color)
         scale_ratio = _parse_scale(scale)

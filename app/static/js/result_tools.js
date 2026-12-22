@@ -123,7 +123,6 @@
                     const form = document.createElement('form');
                     form.action = '/batch_action';
                     form.method = 'POST';
-                    form.style.marginRight = '0.5rem';
 
                     const fields = [
                         ['csrf_token', csrfToken],
@@ -371,8 +370,11 @@
                 offsetY = 0;
             }
 
-            canvas.width = Math.round(drawW);
-            canvas.height = Math.round(drawH);
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            const cw = Math.max(1, Math.round(drawW));
+            const ch = Math.max(1, Math.round(drawH));
+            canvas.width = Math.round(cw * dpr);
+            canvas.height = Math.round(ch * dpr);
             canvas.style.left = `${offsetX}px`;
             canvas.style.top = `${offsetY}px`;
             canvas.style.width = `${drawW}px`;
@@ -380,7 +382,8 @@
             canvas.style.display = 'block';
 
             const ctx = canvas.getContext('2d');
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            ctx.clearRect(0, 0, cw, ch);
 
             const opacity = parseFloat(opacitySelect ? opacitySelect.value : '0.5') || 0.5;
             const position = posSelect ? posSelect.value : 'bottom-right';
@@ -389,13 +392,13 @@
             const lum = 0.299 * r + 0.587 * g + 0.114 * b;
             const shadowColor = lum >= 128 ? `rgba(0,0,0,${opacity * 0.55})` : `rgba(255,255,255,${opacity * 0.55})`;
 
-            const minDim = Math.min(canvas.width, canvas.height);
+            const minDim = Math.min(cw, ch);
             let fontSize = Math.max(10, Math.round(minDim * scaleRatio));
             ctx.font = `700 ${fontSize}px Inter, sans-serif`;
 
             let textW = text ? ctx.measureText(text).width : 0;
-            if (text && textW > canvas.width * 0.88) {
-                fontSize = Math.max(9, Math.floor(fontSize * ((canvas.width * 0.88) / textW)));
+            if (text && textW > cw * 0.88) {
+                fontSize = Math.max(9, Math.floor(fontSize * ((cw * 0.88) / textW)));
                 ctx.font = `700 ${fontSize}px Inter, sans-serif`;
                 textW = ctx.measureText(text).width;
             }
@@ -404,7 +407,7 @@
             let logoW = 0, logoH = 0;
             if (loadedLogo) {
                 const targetH = Math.max(16, Math.round(minDim * scaleRatio * 2.4));
-                const ratio = Math.min(targetH / loadedLogo.height, (canvas.width * 0.4) / loadedLogo.width);
+                const ratio = Math.min(targetH / loadedLogo.height, (cw * 0.4) / loadedLogo.width);
                 logoW = Math.max(1, Math.round(loadedLogo.width * ratio));
                 logoH = Math.max(1, Math.round(loadedLogo.height * ratio));
             }
@@ -432,12 +435,12 @@
             }
 
             if (position === 'tile') {
-                const stepX = Math.max(stampW + canvas.width * 0.1, stampW * 1.5);
-                const stepY = Math.max(stampH + canvas.height * 0.12, stampH * 2.5);
+                const stepX = Math.max(stampW + cw * 0.1, stampW * 1.5, cw / 8);
+                const stepY = Math.max(stampH + ch * 0.12, stampH * 2.5, ch / 8);
                 ctx.save();
-                ctx.translate(canvas.width / 2, canvas.height / 2);
+                ctx.translate(cw / 2, ch / 2);
                 ctx.rotate(-Math.PI / 6);
-                const diag = Math.hypot(canvas.width, canvas.height);
+                const diag = Math.hypot(cw, ch);
                 let row = 0;
                 for (let y = -diag / 2; y < diag / 2; y += stepY) {
                     const shift = (row % 2 === 1) ? stepX / 2 : 0;
@@ -453,16 +456,16 @@
             const pad = Math.max(6, Math.round(minDim * 0.025));
             let x = pad, y = pad;
             if (position === 'center') {
-                x = (canvas.width - stampW) / 2;
-                y = (canvas.height - stampH) / 2;
+                x = (cw - stampW) / 2;
+                y = (ch - stampH) / 2;
             } else if (position === 'bottom-right') {
-                x = canvas.width - stampW - pad;
-                y = canvas.height - stampH - pad;
+                x = cw - stampW - pad;
+                y = ch - stampH - pad;
             } else if (position === 'bottom-left') {
                 x = pad;
-                y = canvas.height - stampH - pad;
+                y = ch - stampH - pad;
             } else if (position === 'top-right') {
-                x = canvas.width - stampW - pad;
+                x = cw - stampW - pad;
                 y = pad;
             }
             renderStampAt(x, y);
@@ -479,7 +482,15 @@
                 const file = logoInput.files && logoInput.files[0];
                 if (!file) {
                     loadedLogo = null;
-                    if (logoLabel) logoLabel.textContent = 'Optional PNG logo...';
+                    if (logoLabel) logoLabel.textContent = 'Optional logo...';
+                    if (clearLogoBtn) clearLogoBtn.classList.add('is-hidden');
+                    drawPreview();
+                    return;
+                }
+                if (file.size > 5 * 1024 * 1024) {
+                    logoInput.value = '';
+                    loadedLogo = null;
+                    if (logoLabel) logoLabel.textContent = 'Max logo size is 5 MB';
                     if (clearLogoBtn) clearLogoBtn.classList.add('is-hidden');
                     drawPreview();
                     return;
@@ -503,9 +514,16 @@
             clearLogoBtn.addEventListener('click', () => {
                 logoInput.value = '';
                 loadedLogo = null;
-                if (logoLabel) logoLabel.textContent = 'Optional PNG logo...';
+                if (logoLabel) logoLabel.textContent = 'Optional logo...';
                 clearLogoBtn.classList.add('is-hidden');
                 drawPreview();
+            });
+        }
+
+        const wmDetails = textInput.closest('details');
+        if (wmDetails) {
+            wmDetails.addEventListener('toggle', () => {
+                if (wmDetails.open) drawPreview();
             });
         }
 
@@ -514,8 +532,24 @@
         if (previewImg.complete) drawPreview();
     }
 
+    // ---- Instant Metadata Table Filter ----
+    function initTagFilter() {
+        const filterInput = document.getElementById('metadata-filter-input');
+        const tbody = document.getElementById('metadata-table-body');
+        if (!filterInput || !tbody) return;
+
+        filterInput.addEventListener('input', () => {
+            const q = filterInput.value.trim().toLowerCase();
+            tbody.querySelectorAll('tr').forEach(row => {
+                const text = row.textContent.toLowerCase();
+                row.style.display = (!q || text.includes(q)) ? '' : 'none';
+            });
+        });
+    }
+
     document.addEventListener('DOMContentLoaded', () => {
         initCustomTemplatesUI();
         initWatermarkPreview();
+        initTagFilter();
     });
 })();

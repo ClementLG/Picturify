@@ -88,6 +88,8 @@ class ImageHandler:
 
         stem, ext = safe_name.rsplit('.', 1)
         ext = ext.lower()
+        # Keep stored filenames compact so signed session cookies stay well below the 4 KB browser limit
+        stem = stem[:64].rstrip('._-')
         if not stem:
             stem = 'image'
 

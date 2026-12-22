@@ -17,6 +17,7 @@ from app.services.lossless_io import (
     replace_webp_exif_lossless,
     strip_jpeg_metadata_lossless,
     strip_png_metadata_lossless,
+    strip_png_xmp_lossless,
     strip_webp_exif_lossless,
 )
 
@@ -257,7 +258,10 @@ def _is_exif_dict_empty(exif_dict):
 
 def _parse_rational(value, signed=False):
     """Parses strings like '2.8', '1/250', or floats into a (numerator, denominator) tuple."""
-    frac = Fraction(str(value).strip()).limit_denominator(1000000)
+    text = str(value).strip()
+    if text.lower() in ('nan', 'inf', '+inf', '-inf', 'infinity', '+infinity', '-infinity'):
+        raise ValueError(f"Non-finite rational value: {value!r}")
+    frac = Fraction(text).limit_denominator(1000000)
     num, den = frac.numerator, frac.denominator
     if not signed and num < 0:
         num = abs(num)
@@ -380,12 +384,19 @@ class ExifManager:
                             drop_xmp=drop_xmp,
                             drop_iptc=drop_iptc,
                         )
-                    if fmt == 'PNG' and exif_bytes is None:
-                        return strip_png_metadata_lossless(source_path, dest_path)
+                    if fmt == 'PNG':
+                        if exif_bytes is None:
+                            return strip_png_metadata_lossless(source_path, dest_path)
+                        if drop_xmp and scrub_tags and set(scrub_tags) == {'XMP'}:
+                            return strip_png_xmp_lossless(source_path, dest_path)
                     if fmt == 'WEBP':
                         if exif_bytes is None:
-                            return strip_webp_exif_lossless(source_path, dest_path)
-                        return replace_webp_exif_lossless(source_path, exif_bytes, dest_path)
+                            return strip_webp_exif_lossless(
+                                source_path, dest_path, strip_xmp=(strip_extra or drop_xmp)
+                            )
+                        return replace_webp_exif_lossless(
+                            source_path, exif_bytes, dest_path, drop_xmp=(strip_extra or drop_xmp)
+                        )
                 except Exception as e:
                     logger.warning(f"Lossless {fmt} container op failed ({e}); falling back to Pillow save.")
 
@@ -640,14 +651,17 @@ class ExifManager:
                     elif tag_type == piexif.TYPES.Undefined:
                         exif_dict[group][tag_id] = str_val.encode('utf-8')
                     elif tag_type in (piexif.TYPES.Short, piexif.TYPES.Long, piexif.TYPES.SLong):
-                        exif_dict[group][tag_id] = int(float(str_val))
+                        num = float(str_val)
+                        if not math.isfinite(num):
+                            raise ValueError(f"Non-finite numeric value: {value!r}")
+                        exif_dict[group][tag_id] = int(num)
                     elif tag_type == piexif.TYPES.Rational:
                         exif_dict[group][tag_id] = _parse_rational(str_val, signed=False)
                     elif tag_type == piexif.TYPES.SRational:
                         exif_dict[group][tag_id] = _parse_rational(str_val, signed=True)
                     else:
                         logger.debug(f"Skipping unsupported EXIF type {tag_type} for tag {key}")
-                except (ValueError, ZeroDivisionError) as e:
+                except (ValueError, ZeroDivisionError, OverflowError) as e:
                     logger.warning(f"Could not convert value {value!r} for tag {key}: {e}")
 
             scrub_tags = [k for k in changes.keys() if k != 'clear_gps']
@@ -797,7 +811,8 @@ class ExifManager:
         exact GPS from XMP — 100% losslessly on JPEG/WebP when quality == 100.
         """
         try:
-            radius_km = max(0.1, min(100.0, float(radius_km)))
+            r = float(radius_km)
+            radius_km = max(0.1, min(100.0, r)) if math.isfinite(r) else 5.0
         except (TypeError, ValueError):
             radius_km = 5.0
 

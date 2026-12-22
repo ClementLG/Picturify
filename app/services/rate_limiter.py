@@ -85,7 +85,12 @@ def rate_limit(scope, limit_config_key, default_limit=30, window_seconds=60):
             allowed, retry_after = rate_limiter.is_allowed(key, limit, window_seconds)
 
             if not allowed:
-                if request.path.startswith('/api/'):
+                wants_json = (
+                    request.path.startswith('/api/')
+                    or request.path.startswith('/session/')
+                    or request.is_json
+                )
+                if wants_json:
                     resp = jsonify({'error': 'Rate limit exceeded. Please try again later.'})
                     resp.status_code = 429
                     resp.headers['Retry-After'] = str(retry_after)

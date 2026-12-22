@@ -1,3 +1,4 @@
+import gzip
 from urllib.parse import urlparse
 
 from flask import Flask, flash, jsonify, redirect, request, url_for
@@ -103,16 +104,65 @@ def _is_safe_redirect_url(target):
     )
 
 
+_COMPRESSIBLE_MIMETYPES = frozenset({
+    'text/html',
+    'text/css',
+    'application/javascript',
+    'text/javascript',
+    'application/json',
+    'image/svg+xml',
+})
+_STATIC_GZIP_CACHE = {}
+_STATIC_GZIP_CACHE_MAX = 64
+
+
 def _register_security_hooks(app):
     @app.after_request
     def add_hardening_headers(response):
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Cross-Origin-Opener-Policy'] = 'same-origin'
         response.headers['Cross-Origin-Resource-Policy'] = 'same-origin'
-        # Prevent shared proxies or browsers from caching private photos/EXIF/API responses
-        if not request.path.startswith('/static/'):
+
+        is_static = request.path.startswith('/static/')
+        if is_static:
+            if request.path.startswith('/static/vendor/'):
+                response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+            else:
+                response.headers['Cache-Control'] = 'public, max-age=86400'
+        else:
+            # Prevent shared proxies or browsers from caching private photos/EXIF/API responses
             response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
             response.headers['Pragma'] = 'no-cache'
+
+        # Gzip-compress text/CSS/JS/JSON/SVG responses when supported by client
+        if (
+            200 <= response.status_code < 300
+            and response.status_code != 204
+            and 'Content-Encoding' not in response.headers
+            and response.mimetype in _COMPRESSIBLE_MIMETYPES
+            and 'gzip' in request.headers.get('Accept-Encoding', '').lower()
+        ):
+            if response.direct_passthrough:
+                response.direct_passthrough = False
+            data = response.get_data()
+            if len(data) >= 500:
+                if is_static:
+                    cache_key = (request.path, response.headers.get('ETag') or len(data))
+                    compressed = _STATIC_GZIP_CACHE.get(cache_key)
+                    if compressed is None:
+                        compressed = gzip.compress(data, compresslevel=6)
+                        if len(_STATIC_GZIP_CACHE) >= _STATIC_GZIP_CACHE_MAX:
+                            _STATIC_GZIP_CACHE.clear()
+                        _STATIC_GZIP_CACHE[cache_key] = compressed
+                else:
+                    compressed = gzip.compress(data, compresslevel=5)
+
+                if len(compressed) < len(data):
+                    response.set_data(compressed)
+                    response.headers['Content-Encoding'] = 'gzip'
+                    response.headers['Content-Length'] = str(len(compressed))
+                    response.vary.add('Accept-Encoding')
+
         return response
 
 

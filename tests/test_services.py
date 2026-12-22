@@ -690,6 +690,75 @@ class TestServices(unittest.TestCase):
             self.assertEqual(img.mode, 'RGBA')
             self.assertEqual(img.info.get('icc_profile'), self.icc)
 
+    def test_webp_xmp_lossless_strip_and_nan_inf_and_long_filename_edge_cases(self):
+        """WebP XMP must be detected & stripped losslessly, NaN/Inf safely handled, and long names truncated."""
+        import struct
+        from app.services.lossless_io import extract_detailed_xmp_iptc
+
+        # 1. Build a WebP with BOTH EXIF and an XMP chunk appended in the RIFF container
+        webp_path = os.path.join(TestConfig.UPLOAD_FOLDER, 'with_xmp.webp')
+        exif_bytes = piexif.dump({'0th': {piexif.ImageIFD.Artist: b'Alice'}, 'Exif': {}, 'GPS': {}, '1st': {}, 'thumbnail': None})
+        xmp_xml = (
+            b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+            b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            b'<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="Adobe Lightroom"/>'
+            b'</rdf:RDF></x:xmpmeta>'
+        )
+        Image.new('RGB', (48, 36), (12, 34, 56)).save(
+            webp_path, format='WEBP', lossless=True, exif=exif_bytes, xmp=xmp_xml
+        )
+        before_meta = extract_detailed_xmp_iptc(webp_path)
+        self.assertEqual(before_meta['xmp'].get('CreatorTool'), 'Adobe Lightroom')
+
+        # Purify WebP losslessly -> both EXIF and XMP must be gone & VP8X flags updated
+        purified = ExifManager.remove_exif(webp_path, quality=100)
+        self.assertIsNotNone(purified)
+        self.assertEqual(ExifManager.get_exif_data(purified), {})
+        after_meta = extract_detailed_xmp_iptc(purified)
+        self.assertEqual(after_meta['xmp_bytes'], 0)
+        self.assertEqual(after_meta['xmp'], {})
+        with Image.open(purified) as im:
+            self.assertEqual(im.getpixel((10, 10)), (12, 34, 56))
+
+        # 2. NaN / Inf inputs must never crash EXIF edit, GPS fuzzing, or Watermark
+        jpg_path = os.path.join(TestConfig.UPLOAD_FOLDER, 'nan_guard.jpg')
+        gps_exif = {
+            '0th': {piexif.ImageIFD.Artist: b'Bob'},
+            'Exif': {},
+            'GPS': {
+                piexif.GPSIFD.GPSLatitudeRef: b'N',
+                piexif.GPSIFD.GPSLatitude: ((48, 1), (51, 1), (2400, 100)),
+                piexif.GPSIFD.GPSLongitudeRef: b'E',
+                piexif.GPSIFD.GPSLongitude: ((2, 1), (21, 1), (700, 100)),
+            },
+            '1st': {},
+            'thumbnail': None,
+        }
+        create_dummy_image(jpg_path, format='JPEG', exif_data=gps_exif)
+
+        fuzzed = ExifManager.fuzz_gps(jpg_path, radius_km='nan')
+        self.assertIsNotNone(fuzzed)
+        lat, lon = ExifManager.get_lat_lon(ExifManager.get_exif_data(fuzzed))
+        self.assertIsNotNone(lat)
+        self.assertIsNotNone(lon)
+
+        edited = ExifManager.modify_exif(jpg_path, {'FNumber': 'nan', 'ISOSpeedRatings': 'inf', 'Artist': 'Safe'})
+        self.assertIsNotNone(edited)
+        self.assertEqual(ExifManager.get_exif_data(edited).get('Artist'), 'Safe')
+
+        wm = WatermarkManager.apply_watermark(jpg_path, text='Test', opacity='nan', scale='inf')
+        self.assertIsNotNone(wm)
+
+        # 3. Very long uploaded filename stem must be safely truncated (protects 4KB cookie limit)
+        long_name = ('a' * 180) + '.jpg'
+        from werkzeug.datastructures import FileStorage
+        with open(jpg_path, 'rb') as f:
+            fs = FileStorage(stream=f, filename=long_name, content_type='image/jpeg')
+            stored = ImageHandler.save_image(fs)
+        self.assertIsNotNone(stored)
+        # 32 hex + '_' + <=64 stem + '.jpg' = <= 101 chars
+        self.assertLessEqual(len(stored), 105)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -562,6 +562,152 @@ class TestRoutes(unittest.TestCase):
         )
         self.assertEqual(wm_resp.status_code, 302)
 
+    def test_performance_gzip_caching_and_accessibility_seo(self):
+        """Verify gzip compression, static caching, lightweight logo assets, SEO meta, and accessibility."""
+        import gzip as gzip_mod
+
+        # 1. Homepage HTML: gzip compressed, no-store, SEO description, accessible controls
+        r_html = self.client.get('/', headers={'Accept-Encoding': 'gzip, deflate'})
+        self.assertEqual(r_html.status_code, 200)
+        self.assertEqual(r_html.headers.get('Content-Encoding'), 'gzip')
+        self.assertIn('Accept-Encoding', r_html.headers.get('Vary', ''))
+        self.assertIn('no-store', r_html.headers.get('Cache-Control', ''))
+        html = gzip_mod.decompress(r_html.data).decode('utf-8')
+        self.assertIn('<meta name="description"', html)
+        self.assertIn('aria-label="Toggle dark or light mode"', html)
+        self.assertIn('<main ', html)
+        self.assertIn('img/logo.webp', html)
+        self.assertIn('defer></script>', html)
+
+        # 2. Vendor CSS: gzipped & immutable cache
+        with self.client.get(
+            '/static/vendor/bulma/bulma.min.css',
+            headers={'Accept-Encoding': 'gzip'},
+        ) as r_bulma:
+            self.assertEqual(r_bulma.status_code, 200)
+            self.assertEqual(r_bulma.headers.get('Content-Encoding'), 'gzip')
+            self.assertIn('immutable', r_bulma.headers.get('Cache-Control', ''))
+            self.assertLess(len(r_bulma.data), 35_000)
+
+        # 3. Font Awesome CSS: font-display: swap (no font-display: block)
+        with self.client.get(
+            '/static/vendor/fontawesome/css/all.min.css',
+            headers={'Accept-Encoding': 'gzip'},
+        ) as r_fa:
+            self.assertEqual(r_fa.status_code, 200)
+            fa_css = gzip_mod.decompress(r_fa.data).decode('utf-8')
+            self.assertNotIn('font-display:block', fa_css)
+            self.assertIn('font-display:swap', fa_css)
+
+        # 4. Custom CSS: 24h cache & gzipped
+        with self.client.get(
+            '/static/css/custom.css',
+            headers={'Accept-Encoding': 'gzip'},
+        ) as r_css:
+            self.assertEqual(r_css.status_code, 200)
+            self.assertEqual(r_css.headers.get('Content-Encoding'), 'gzip')
+            self.assertIn('max-age=86400', r_css.headers.get('Cache-Control', ''))
+
+        # 5. Optimized binary images are tiny and not double-compressed
+        for path in ('/static/img/logo.webp', '/static/img/favicon.png'):
+            with self.client.get(path, headers={'Accept-Encoding': 'gzip'}) as r_img:
+                self.assertEqual(r_img.status_code, 200)
+                self.assertIsNone(r_img.headers.get('Content-Encoding'))
+                self.assertLess(len(r_img.data), 15_000)
+
+    def test_edge_cases_mixed_chunk_batch_empty_custom_tpl_and_keepalive_429(self):
+        """Mixed chunked batch skips invalid extension, empty custom batch template refuses wipe, keepalive 429 is JSON."""
+        # 1. Mixed chunked batch: 1 unsupported .txt + 1 valid .jpg -> valid photo still completes cleanly
+        init_r = self.client.post('/upload/init', json={'file_count': 2})
+        self.assertEqual(init_r.status_code, 200)
+        token = init_r.get_json()['upload_token']
+
+        bad_r = self.client.post(
+            '/upload/chunk',
+            data={
+                'upload_token': token,
+                'file_id': 'a' * 32,
+                'filename': 'notes.txt',
+                'chunk_index': '0',
+                'total_chunks': '1',
+                'chunk_size': '1024',
+                'chunk': (io.BytesIO(b'hello'), 'chunk.bin'),
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(bad_r.status_code, 400)
+        self.assertEqual(bad_r.get_json().get('status'), 'file_skipped')
+
+        buf = io.BytesIO()
+        Image.new('RGB', (32, 32), (10, 20, 30)).save(buf, format='JPEG')
+        buf.seek(0)
+        ok_r = self.client.post(
+            '/upload/chunk',
+            data={
+                'upload_token': token,
+                'file_id': 'b' * 32,
+                'filename': 'good.jpg',
+                'chunk_index': '0',
+                'total_chunks': '1',
+                'chunk_size': '102400',
+                'chunk': (buf, 'chunk.bin'),
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(ok_r.status_code, 200)
+        self.assertEqual(ok_r.get_json().get('status'), 'file_complete')
+
+        done_r = self.client.post('/upload/complete', json={'upload_token': token})
+        self.assertEqual(done_r.status_code, 200)
+        self.assertIn('/result/', done_r.get_json()['redirect'])
+
+        # 2. Empty custom_template in batch_action must NOT wipe tags
+        buf1, buf2 = io.BytesIO(), io.BytesIO()
+        ex = piexif.dump({'0th': {piexif.ImageIFD.Artist: b'KeepMe'}, 'Exif': {}, 'GPS': {}, '1st': {}, 'thumbnail': None})
+        Image.new('RGB', (20, 20), (1, 2, 3)).save(buf1, format='JPEG', exif=ex)
+        Image.new('RGB', (20, 20), (4, 5, 6)).save(buf2, format='JPEG', exif=ex)
+        buf1.seek(0)
+        buf2.seek(0)
+        up = self.client.post(
+            '/',
+            data={'image': [(buf1, 'b1.jpg'), (buf2, 'b2.jpg')]},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(up.status_code, 302)
+        with self.client.session_transaction() as sess:
+            batch_before = list(sess.get('batch_files', []))
+        self.assertEqual(len(batch_before), 2)
+
+        ba = self.client.post(
+            '/batch_action',
+            data={'action': 'custom_template', 'custom_tags': '[]', 'custom_template_name': 'Empty'},
+        )
+        self.assertEqual(ba.status_code, 302)
+        # EXIF Artist must remain untouched because empty custom template was rejected
+        from app.services.exif_manager import ExifManager
+        self.assertEqual(
+            ExifManager.get_exif_data(os.path.join(TestConfig.UPLOAD_FOLDER, batch_before[0])).get('Artist'),
+            'KeepMe',
+        )
+
+        # 3. /session/keepalive rate limit must return JSON 429 (not 302 redirect)
+        from app.services.rate_limiter import rate_limiter
+        rate_limiter.reset()
+        prev_rl = self.app.config.get('RATE_LIMIT_ENABLED')
+        prev_lim = self.app.config.get('RATE_LIMIT_ACTION_PER_MIN')
+        try:
+            self.app.config['RATE_LIMIT_ENABLED'] = True
+            self.app.config['RATE_LIMIT_ACTION_PER_MIN'] = 1
+            self.client.post('/session/keepalive', json={'batch': True})
+            r429 = self.client.post('/session/keepalive', json={'batch': True})
+            self.assertEqual(r429.status_code, 429)
+            self.assertTrue(r429.is_json)
+            self.assertIn('Retry-After', r429.headers)
+        finally:
+            self.app.config['RATE_LIMIT_ENABLED'] = prev_rl
+            self.app.config['RATE_LIMIT_ACTION_PER_MIN'] = prev_lim
+            rate_limiter.reset()
+
 
 if __name__ == '__main__':
     unittest.main()

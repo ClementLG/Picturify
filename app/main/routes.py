@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -31,7 +32,7 @@ from app.services.storage_manager import StorageManager
 from app.services.watermark_manager import WatermarkManager
 
 
-_MAX_SESSION_OWNED_FILES = 50
+_MAX_SESSION_OWNED_FILES = 25
 _UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024  # 2 MB per chunk (safe for slow connections & reverse proxies)
 _MAX_CHUNK_BYTES = 4 * 1024 * 1024
 _HEX32_RE = re.compile(r'^[0-9a-f]{32}$')
@@ -44,6 +45,16 @@ def _parse_quality(raw_value):
     except (TypeError, ValueError):
         return default_q
     return max(1, min(100, q))
+
+
+def _parse_radius_km(raw_value, default=5.0):
+    try:
+        r = float(raw_value)
+        if not math.isfinite(r):
+            return default
+        return max(0.1, min(100.0, r))
+    except (TypeError, ValueError):
+        return default
 
 
 def _register_owned_files(filenames):
@@ -171,7 +182,10 @@ def index():
                 skipped_count += 1
 
         if not saved_filenames:
-            flash('No valid image files could be processed. Supported formats: JPG, PNG, WEBP, HEIC, TIFF.', 'danger')
+            flash(
+                'No valid image files could be processed. Supported formats: JPG, PNG, WEBP, AVIF, HEIC, TIFF, RAW.',
+                'danger',
+            )
             return redirect(request.url)
 
         _register_owned_files(saved_filenames)
@@ -286,6 +300,14 @@ def upload_chunk():
     if not _HEX32_RE.match(file_id) or not original_filename:
         return jsonify({'error': 'Invalid chunk parameters.'}), 400
 
+    if not ImageHandler.allowed_file(original_filename):
+        active['skipped'] = active.get('skipped', 0) + 1
+        session['active_upload'] = active
+        return jsonify({
+            'status': 'file_skipped',
+            'error': f'Unsupported file type: {original_filename}',
+        }), 400
+
     # Prevent abusing one upload_token to create more partial files than declared in /upload/init
     seen_ids = list(active.get('file_ids', []))
     expected_count = int(active.get('expected', 1))
@@ -295,9 +317,6 @@ def upload_chunk():
         seen_ids.append(file_id)
         active['file_ids'] = seen_ids
         session['active_upload'] = active
-
-    if not ImageHandler.allowed_file(original_filename):
-        return jsonify({'error': f'Unsupported file type: {original_filename}'}), 400
 
     try:
         chunk_index = int(request.form.get('chunk_index', -1))
@@ -398,7 +417,7 @@ def upload_complete():
     saved_filenames = [f for f in active.get('files', []) if ImageHandler.file_exists(f)]
     if not saved_filenames:
         return jsonify({
-            'error': 'No valid image files could be processed. Supported formats: JPG, PNG, WEBP, HEIC, TIFF.'
+            'error': 'No valid image files could be processed. Supported formats: JPG, PNG, WEBP, AVIF, HEIC, TIFF, RAW.'
         }), 400
 
     skipped = active.get('skipped', 0)
@@ -533,10 +552,25 @@ def download(filename):
             with Image.open(file_path) as img:
                 fmt = (img.format or 'JPEG').upper()
                 exif_bytes = img.info.get('exif')
+                if not exif_bytes and fmt == 'TIFF':
+                    try:
+                        ex = img.getexif()
+                        if ex:
+                            exif_bytes = ex.tobytes()
+                    except Exception:
+                        exif_bytes = None
                 img_to_save, save_kwargs = build_save_kwargs(
                     img, fmt, quality=quality, subsampling=subsampling, exif_bytes=exif_bytes
                 )
-                img_to_save.save(img_io, **save_kwargs)
+                try:
+                    img_to_save.save(img_io, **save_kwargs)
+                except RuntimeError:
+                    if fmt == 'TIFF' and 'compression' in save_kwargs:
+                        save_kwargs.pop('compression', None)
+                        img_io = io.BytesIO()
+                        img_to_save.save(img_io, **save_kwargs)
+                    else:
+                        raise
 
             img_io.seek(0)
             return send_file(
@@ -605,11 +639,7 @@ def fuzz_gps(filename):
         flash('File not found.', 'warning')
         return redirect(url_for('main.index'))
 
-    try:
-        radius_km = float(request.form.get('radius_km', 5.0))
-    except (TypeError, ValueError):
-        radius_km = 5.0
-    radius_km = max(0.1, min(100.0, radius_km))
+    radius_km = _parse_radius_km(request.form.get('radius_km', 5.0))
 
     quality = _parse_quality(request.form.get('quality', current_app.config['IMAGE_QUALITY']))
     fuzzed_path = ExifManager.fuzz_gps(file_path, radius_km=radius_km, quality=quality)
@@ -845,6 +875,9 @@ def batch_action():
         except (TypeError, ValueError):
             parsed = []
         kept_tags = MetadataTemplates.sanitize_custom_tags(parsed)
+        if not kept_tags:
+            flash('Custom template has no valid tags to keep.', 'warning')
+            return redirect(url_for('main.batch_result'))
         custom_label = (request.form.get('custom_template_name') or 'Custom').strip()[:40]
 
         def worker(item):
@@ -854,12 +887,9 @@ def batch_action():
             )
             return fname, out
 
-        label = f'Optimized ({custom_label})'
+        label = f'Optimized ({custom_label or "Custom"})'
     elif action == 'fuzz_gps':
-        try:
-            radius_km = float(request.form.get('radius_km', 5.0))
-        except (TypeError, ValueError):
-            radius_km = 5.0
+        radius_km = _parse_radius_km(request.form.get('radius_km', 5.0))
 
         def worker(item):
             fname, fpath = item
@@ -912,6 +942,7 @@ def download_batch():
     # SpooledTemporaryFile caps RAM usage at 10 MB and spills larger ZIPs cleanly to disk
     spooled = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode='w+b')
     used_arcnames = {}
+    added_count = 0
     with zipfile.ZipFile(spooled, 'w', zipfile.ZIP_STORED) as zf:
         for fname in filenames:
             file_path = ImageHandler.get_path(fname)
@@ -928,6 +959,12 @@ def download_batch():
                 arcname = clean_name
 
             zf.write(file_path, arcname=arcname)
+            added_count += 1
+
+    if added_count == 0:
+        spooled.close()
+        flash('Files in your batch have expired. Please upload again.', 'warning')
+        return redirect(url_for('main.index'))
 
     spooled.seek(0)
     return send_file(

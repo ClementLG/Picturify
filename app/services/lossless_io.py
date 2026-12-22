@@ -624,28 +624,74 @@ def _parse_xmp_xml_details(xml_text):
     return details
 
 
+def _read_webp_xmp_chunk(source_path):
+    """Reads the XMP chunk directly from a WebP RIFF container without loading pixel data."""
+    try:
+        with open(source_path, 'rb') as f:
+            header = f.read(12)
+            if len(header) < 12 or header[0:4] != b'RIFF' or header[8:12] != b'WEBP':
+                return None
+            while True:
+                ch = f.read(8)
+                if len(ch) < 8:
+                    break
+                fourcc = ch[0:4]
+                size = struct.unpack('<I', ch[4:8])[0]
+                if fourcc == b'XMP ' and 0 < size <= 256 * 1024:
+                    return f.read(size)
+                skip = size + (size & 1)
+                f.seek(skip, os.SEEK_CUR)
+    except OSError:
+        return None
+    return None
+
+
+def _read_png_xmp_chunk(source_path):
+    """Reads an Adobe XMP iTXt chunk directly from a PNG without loading IDAT pixels."""
+    try:
+        with open(source_path, 'rb') as f:
+            sig = f.read(8)
+            if sig != PNG_SIGNATURE:
+                return None
+            while True:
+                ch = f.read(8)
+                if len(ch) < 8:
+                    break
+                length = struct.unpack('>I', ch[0:4])[0]
+                ctype = ch[4:8]
+                if ctype == b'iTXt' and 0 < length <= 256 * 1024:
+                    payload = f.read(length)
+                    f.seek(4, os.SEEK_CUR)  # skip CRC
+                    if payload.startswith(b'XML:com.adobe.xmp\x00'):
+                        return payload
+                else:
+                    f.seek(length + 4, os.SEEK_CUR)
+                if ctype == b'IEND':
+                    break
+    except OSError:
+        return None
+    return None
+
+
 def extract_detailed_xmp_iptc(source_path):
     """
     Returns detailed structured XMP and IPTC metadata dictionaries plus raw byte sizes.
-    Reads bounded slices so large non-JPEG files do not allocate excessive RAM.
+    Reads container chunks directly so large JPEG/PNG/WebP/TIFF/AVIF files never allocate
+    excessive RAM and XMP chunks placed after image data are always detected.
     """
     result = {'xmp': {}, 'iptc': {}, 'xmp_bytes': 0, 'iptc_bytes': 0}
     try:
         with open(source_path, 'rb') as f:
-            head = f.read(2)
-            if head == b'\xFF\xD8':
-                # Read up to 4 MB header window for JPEG segments (metadata always precedes SOS)
-                raw = head + f.read(4 * 1024 * 1024)
-            else:
-                raw = head + f.read(512 * 1024)
+            head = f.read(12)
     except OSError:
         return result
 
-    if raw.startswith(b'\xFF\xD8'):
+    if head.startswith(b'\xFF\xD8'):
         try:
+            with open(source_path, 'rb') as f:
+                raw = f.read(4 * 1024 * 1024)
             segments, _ = _parse_jpeg_segments(raw)
-        except ValueError:
-            # If metadata + SOS exceeded 4 MB (extremely rare), fall back safely
+        except (OSError, ValueError):
             return result
 
         for marker, payload in segments:
@@ -662,14 +708,41 @@ def extract_detailed_xmp_iptc(source_path):
                 result['iptc'].update(_parse_app13_iptc(payload))
         return result
 
-    # Non-JPEG fallback (PNG/WebP/TIFF/AVIF XMP packet if embedded near start of file)
-    xmp_start = raw.find(b'<x:xmpmeta')
-    if xmp_start != -1:
-        xmp_end = raw.find(b'</x:xmpmeta>', xmp_start)
-        if xmp_end != -1 and (xmp_end - xmp_start) < 65_536:
-            xml_bytes = raw[xmp_start:xmp_end + len(b'</x:xmpmeta>')]
+    # Container-aware XMP scan for PNG and WebP (handles XMP placed after IDAT/VP8 pixels)
+    raw_xmp_bytes = None
+    if head.startswith(PNG_SIGNATURE):
+        raw_xmp_bytes = _read_png_xmp_chunk(source_path)
+    elif len(head) >= 12 and head[0:4] == b'RIFF' and head[8:12] == b'WEBP':
+        raw_xmp_bytes = _read_webp_xmp_chunk(source_path)
+
+    if raw_xmp_bytes:
+        xmp_start = raw_xmp_bytes.find(b'<x:xmpmeta')
+        xmp_end = raw_xmp_bytes.find(b'</x:xmpmeta>', xmp_start) if xmp_start != -1 else -1
+        if xmp_start != -1 and xmp_end != -1:
+            xml_bytes = raw_xmp_bytes[xmp_start:xmp_end + len(b'</x:xmpmeta>')]
             result['xmp_bytes'] = len(xml_bytes)
             result['xmp'].update(_parse_xmp_xml_details(xml_bytes.decode('utf-8', errors='replace')))
+            return result
+
+    # Generic fallback for TIFF/AVIF/HEIF (check header and tail slices)
+    try:
+        file_size = os.path.getsize(source_path)
+        with open(source_path, 'rb') as f:
+            slices = [f.read(512 * 1024)]
+            if file_size > 512 * 1024:
+                f.seek(max(0, file_size - 256 * 1024))
+                slices.append(f.read(256 * 1024))
+        for raw in slices:
+            xmp_start = raw.find(b'<x:xmpmeta')
+            if xmp_start != -1:
+                xmp_end = raw.find(b'</x:xmpmeta>', xmp_start)
+                if xmp_end != -1 and (xmp_end - xmp_start) < 65_536:
+                    xml_bytes = raw[xmp_start:xmp_end + len(b'</x:xmpmeta>')]
+                    result['xmp_bytes'] = len(xml_bytes)
+                    result['xmp'].update(_parse_xmp_xml_details(xml_bytes.decode('utf-8', errors='replace')))
+                    break
+    except OSError:
+        pass
 
     return result
 
@@ -801,26 +874,123 @@ def strip_png_metadata_lossless(source_path, dest_path):
     return dest_path
 
 
-def strip_webp_exif_lossless(source_path, dest_path):
-    """Losslessly strips EXIF chunk from a WebP container using piexif."""
+def _strip_webp_chunks_bytes(raw, drop_exif=False, drop_xmp=False):
+    """
+    Losslessly strips EXIF and/or XMP chunks from a WebP RIFF stream and updates
+    VP8X header flags + RIFF size without decoding or re-encoding image frames.
+    """
+    if len(raw) < 12 or raw[0:4] != b'RIFF' or raw[8:12] != b'WEBP':
+        raise ValueError("Not a valid WebP RIFF stream.")
+
+    chunks = []
+    pos = 12
+    n = len(raw)
+    while pos + 8 <= n:
+        fourcc = raw[pos:pos + 4]
+        size = struct.unpack('<I', raw[pos + 4:pos + 8])[0]
+        data_start = pos + 8
+        data_end = data_start + size
+        if data_end > n:
+            raise ValueError(f"Truncated WebP chunk {fourcc!r}.")
+        payload = raw[data_start:data_end]
+        pos = data_end + (size & 1)
+
+        if drop_exif and fourcc == b'EXIF':
+            continue
+        if drop_xmp and fourcc == b'XMP ':
+            continue
+        chunks.append((fourcc, payload))
+
+    has_exif = any(c == b'EXIF' for c, _ in chunks)
+    has_xmp = any(c == b'XMP ' for c, _ in chunks)
+
+    # Update VP8X feature flags if present (bit 3 = EXIF 0x08, bit 2 = XMP 0x04)
+    updated_chunks = []
+    for fourcc, payload in chunks:
+        if fourcc == b'VP8X' and len(payload) == 10:
+            flags = payload[0]
+            if not has_exif:
+                flags &= ~0x08
+            if not has_xmp:
+                flags &= ~0x04
+            payload = bytes([flags]) + payload[1:]
+        updated_chunks.append((fourcc, payload))
+
+    body = bytearray(b'WEBP')
+    for fourcc, payload in updated_chunks:
+        body.extend(fourcc)
+        body.extend(struct.pack('<I', len(payload)))
+        body.extend(payload)
+        if len(payload) & 1:
+            body.append(0)
+
+    out = b'RIFF' + struct.pack('<I', len(body)) + bytes(body)
+    return out
+
+
+def strip_webp_exif_lossless(source_path, dest_path, strip_xmp=True):
+    """Losslessly strips EXIF (and optionally XMP) chunks from a WebP container."""
     with open(source_path, 'rb') as f:
         raw = f.read()
 
-    out_buf = io.BytesIO()
-    piexif.remove(raw, out_buf)
-    atomic_write_bytes(dest_path, out_buf.getvalue())
+    cleaned = _strip_webp_chunks_bytes(raw, drop_exif=True, drop_xmp=strip_xmp)
+    atomic_write_bytes(dest_path, cleaned)
     return dest_path
 
 
-def replace_webp_exif_lossless(source_path, exif_bytes, dest_path):
-    """Losslessly inserts or replaces EXIF chunk in a WebP container using piexif."""
+def replace_webp_exif_lossless(source_path, exif_bytes, dest_path, drop_xmp=False):
+    """Losslessly inserts or replaces EXIF chunk in a WebP container (and optionally drops XMP)."""
     with open(source_path, 'rb') as f:
         raw = f.read()
 
-    out_buf = io.BytesIO()
+    if drop_xmp:
+        raw = _strip_webp_chunks_bytes(raw, drop_exif=False, drop_xmp=True)
+
     if exif_bytes:
+        out_buf = io.BytesIO()
         piexif.insert(exif_bytes, raw, out_buf)
+        result_bytes = out_buf.getvalue()
     else:
-        piexif.remove(raw, out_buf)
-    atomic_write_bytes(dest_path, out_buf.getvalue())
+        result_bytes = _strip_webp_chunks_bytes(raw, drop_exif=True, drop_xmp=drop_xmp)
+
+    atomic_write_bytes(dest_path, result_bytes)
+    return dest_path
+
+
+def strip_png_xmp_lossless(source_path, dest_path):
+    """Losslessly removes only XMP iTXt chunks from a PNG while preserving EXIF, alpha, and ICC."""
+    with open(source_path, 'rb') as f:
+        raw = f.read()
+
+    if len(raw) < 8 or raw[:8] != PNG_SIGNATURE:
+        raise ValueError("Not a valid PNG stream.")
+
+    pos = 8
+    n = len(raw)
+    out = bytearray(PNG_SIGNATURE)
+    saw_iend = False
+
+    while pos + 12 <= n:
+        length = struct.unpack('>I', raw[pos:pos + 4])[0]
+        chunk_type = raw[pos + 4:pos + 8]
+        chunk_end = pos + 12 + length
+        if chunk_end > n:
+            raise ValueError(f"Truncated PNG chunk {chunk_type!r} at offset {pos}.")
+
+        is_xmp = (
+            chunk_type == b'iTXt'
+            and raw[pos + 8:pos + 8 + min(length, 18)] == b'XML:com.adobe.xmp\x00'
+        )
+        if not is_xmp:
+            out.extend(raw[pos:chunk_end])
+
+        pos = chunk_end
+        if chunk_type == b'IEND':
+            saw_iend = True
+            break
+
+    if not saw_iend:
+        raise ValueError("PNG missing IEND chunk.")
+
+    atomic_write_bytes(dest_path, bytes(out))
     return dest_path
